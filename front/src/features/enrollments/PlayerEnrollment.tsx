@@ -74,6 +74,7 @@ function Upload({ label, photo = false, scanner = false, onChange, onProcessing 
   label: string; photo?: boolean; scanner?: boolean; onChange: (file: File | null) => void; onProcessing?: (busy: boolean) => void;
 }) {
   const upload = useRef<HTMLInputElement>(null);
+  const scanRequest = useRef<AbortController | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
@@ -83,7 +84,14 @@ function Upload({ label, photo = false, scanner = false, onChange, onProcessing 
   const previewRef = useRef("");
   const selection = useRef(0);
   const [processing, setProcessing] = useState(false), [uploadError, setUploadError] = useState("");
-  useEffect(() => () => { selection.current++; if (previewRef.current) URL.revokeObjectURL(previewRef.current); onProcessing?.(false); }, []);
+  useEffect(() => () => { scanRequest.current?.abort(); selection.current++; if (previewRef.current) URL.revokeObjectURL(previewRef.current); onProcessing?.(false); }, []);
+  function cancelScan() {
+    if (!scanRequest.current) return;
+    scanRequest.current.abort();
+    scanRequest.current = null;
+    setScanning(false);
+    onProcessing?.(false);
+  }
   async function select(file: File | null, scanned = false) {
     setZoomOpen(false);
     const version = ++selection.current;
@@ -103,21 +111,38 @@ function Upload({ label, photo = false, scanner = false, onChange, onProcessing 
     finally { if (version === selection.current) { setProcessing(false); onProcessing?.(false); } }
   }
   async function scanDocument() {
+    if (scanRequest.current) return;
+    const request = new AbortController();
+    scanRequest.current = request;
     setUploadError(""); setScanning(true); onProcessing?.(true);
     try {
       const response = await fetch("http://127.0.0.1:47631/scan", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-        signal: AbortSignal.timeout(180000),
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(180000)]),
       });
       if (response.status === 409) throw new Error("El escaneo fue cancelado.");
       if (!response.ok || !response.headers.get("content-type")?.startsWith("image/jpeg")) throw new Error("No se pudo escanear. Revisa la conexión y el controlador del escáner.");
       const blob = await response.blob();
+      if (request.signal.aborted) return;
       if (!blob.size || blob.size > ENROLLMENT_FILE_MAX_BYTES) throw new Error("La imagen escaneada no es válida.");
+      scanRequest.current = null;
+      setScanning(false);
       await select(new File([blob], "documento-escaneado.jpg", {type: "image/jpeg"}), true);
       setZoomOpen(true);
     } catch (reason) {
-      setUploadError(reason instanceof TypeError ? "No se pudo conectar. Inicia el conector de escáner en esta computadora y permite el acceso local en el navegador." : reason instanceof Error ? reason.message : "No se pudo escanear.");
-    } finally { setScanning(false); onProcessing?.(false); }
+      if (request.signal.aborted) return;
+      if (reason instanceof DOMException && reason.name === "TimeoutError") {
+        setUploadError("El escáner tardó demasiado. Cierra la ventana del escáner y usa Adjuntar o Tomar foto para continuar.");
+      } else {
+        setUploadError(reason instanceof TypeError ? "No se pudo conectar. Abre el conector de escáner y permite el acceso local en el navegador, o usa Adjuntar." : reason instanceof Error ? reason.message : "No se pudo escanear.");
+      }
+    } finally {
+      if (scanRequest.current === request) {
+        scanRequest.current = null;
+        setScanning(false);
+        onProcessing?.(false);
+      }
+    }
   }
   return <Card as="section" className={"upload-box " + (photo ? "player-photo" : "")}>
     <p>{label}</p>
@@ -140,15 +165,16 @@ function Upload({ label, photo = false, scanner = false, onChange, onProcessing 
       <Button type="button" onClick={() => upload.current?.click()}>Adjuntar</Button>
       <Button type="button" onClick={() => setCameraOpen(true)}>Tomar foto</Button>
       {scanner && <Button type="button" disabled={scanning || processing} onClick={() => void scanDocument()}>{scanning ? "Escaneando…" : "Escanear documento"}</Button>}
+      {scanning && <Button type="button" onClick={() => { cancelScan(); setUploadError("Si la ventana del escáner sigue abierta, ciérrala. Puedes usar Adjuntar o Tomar foto."); }}>Cancelar escaneo</Button>}
     </div>
     <Input ref={upload} type="file" hidden accept={photo ? "image/jpeg,image/png" : "image/jpeg,image/png,application/pdf"}
       onChange={event => {
         const file = event.target.files?.[0] || null;
-        void select(file);
+        if (file) { cancelScan(); void select(file); }
         event.target.value = "";
       }} />
     {cameraOpen && <CameraCapture selfie={photo} onClose={() => setCameraOpen(false)}
-      onCapture={file => { void select(file); setCameraOpen(false); }} />}
+      onCapture={file => { cancelScan(); void select(file); setCameraOpen(false); }} />}
     {processing && <small role="status">Comprimiendo foto…</small>}
     {uploadError && <p className="error" role="alert">{uploadError}</p>}
     {scanner && <p><small>En Windows, abre el conector de escáner y selecciona la Brother; el recorte se hará automáticamente. <a href="https://github.com/marcoantonio1999/futsi/releases/download/conector-escaner-v1.0.0/Conector-escaner-Inscripciones.zip">Descargar conector para Windows</a></small></p>}
@@ -171,40 +197,112 @@ function Terms({ items, guardian, player }: { items: string[]; guardian?: string
   </section>;
 }
 
+type PaperEnrollment = {name: string; phone: string; photo: Blob; identity: Blob; folio?: number};
+
+function PaperEnrollmentSheet({ data, birthDate, defaults }: { data: PaperEnrollment; birthDate: string; defaults: Defaults | null }) {
+  const [photo, setPhoto] = useState("");
+  const [identity, setIdentity] = useState("");
+  const [loaded, setLoaded] = useState({photo: false, identity: false});
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const request = new AbortController();
+    const photoUrl = URL.createObjectURL(data.photo);
+    const identityUrl = data.identity.type === "application/pdf" ? "" : URL.createObjectURL(data.identity);
+    setPhoto(photoUrl);
+    if (identityUrl) setIdentity(identityUrl);
+    else {
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30000)]);
+      void import("./renderRegistrationPdf")
+        .then(({ renderRegistrationPdf }) => renderRegistrationPdf(data.identity, signal, 1))
+        .then(([first]) => {
+          if (request.signal.aborted) return;
+          if (first) setIdentity(first);
+          else setFailed(true);
+        })
+        .catch(() => { if (!request.signal.aborted) setFailed(true); });
+    }
+    return () => {
+      request.abort();
+      URL.revokeObjectURL(photoUrl);
+      if (identityUrl) URL.revokeObjectURL(identityUrl);
+    };
+  }, [data]);
+  const ready = loaded.photo && loaded.identity;
+  return <>
+    <div className="no-print">
+      <Button type="button" disabled={!ready} onClick={() => window.print()}>Imprimir hoja para firma</Button>
+      {!ready && !failed && <p role="status">Preparando la hoja para imprimir…</p>}
+      {failed && <p role="alert">La inscripción quedó guardada. Una imagen no se pudo preparar aquí.</p>}
+      {data.folio && <p>Folio {data.folio}</p>}
+      <p>Para volver a imprimir, busca el nombre del jugador en Validar y elige Ver hoja para imprimir.</p>
+    </div>
+    <section className="enrollment-paper-signature">
+      <h1>Hoja de inscripción</h1>
+      <p><strong>Nombre:</strong> {data.name}</p>
+      <p><strong>Fecha de nacimiento:</strong> {birthDate}</p>
+      <p><strong>Equipo:</strong> {defaults?.team} · <strong>Torneo:</strong> {defaults?.tournament}</p>
+      <p><strong>Teléfono:</strong> {data.phone || "No registrado"}</p>
+      <div className="enrollment-paper-images">
+        {photo && <img src={photo} alt="Foto del jugador" width={120}
+          onLoad={() => setLoaded(current => ({...current, photo: true}))} onError={() => setFailed(true)} />}
+        {identity && <img src={identity} alt="Documento de identidad" width={240}
+          onLoad={() => setLoaded(current => ({...current, identity: true}))} onError={() => setFailed(true)} />}
+      </div>
+      <Terms items={defaults?.terms || []} />
+      <p className="enrollment-paper-signature-line">Firma del jugador</p>
+    </section>
+  </>;
+}
+
 export function PublicPlayerEnrollment({ invitation, embedded = false, staffToken, onCompleted, onBusyChange }: {
   invitation: string; embedded?: boolean; staffToken?: string; onCompleted?: (completed: boolean) => void; onBusyChange?: (busy: boolean) => void;
 }) {
   const [step, setStep] = useState(embedded ? 1 : 0), [accepted, setAccepted] = useState(false);
   const [birthDate, setBirthDate] = useState(""), minor = under18(birthDate);
   const [identity, setIdentity] = useState("unknown");
-  const [chooseIdentity, setChooseIdentity] = useState(false);
   const [minorMode, setMinorMode] = useState(false);
   const [extracted, setExtracted] = useState({given_names: "", paternal_surname: "", maternal_surname: ""});
   const [readBusy, setReadBusy] = useState(false);
+  const identityRead = useRef<AbortController | null>(null);
+  useEffect(() => () => identityRead.current?.abort(), []);
   const [documentAge, setDocumentAge] = useState("");
   const [extractedCurp, setExtractedCurp] = useState("");
-  const [paperData, setPaperData] = useState<{name: string; phone: string; photo: string; ine: string} | null>(null);
+  const [paperData, setPaperData] = useState<PaperEnrollment | null>(null);
   const paperFlow = !minor && !minorMode;
+  function cancelIdentityRead() {
+    if (!identityRead.current) return;
+    identityRead.current.abort();
+    identityRead.current = null;
+    setReadBusy(false);
+  }
   async function readIdentity() {
-    if (minorMode ? !files.minor_credential : !files.ine_front || !files.player_photo) {
-      setError(minorMode ? "Adjunta el documento del menor para procesar los datos." : "Adjunta la identificación y la selfie para procesar los datos.");
+    if (identityRead.current) return;
+    const file = minorMode ? files.minor_credential : files.ine_front;
+    if (!file) {
+      setError(minorMode ? "Adjunta el documento del menor para procesar los datos." : "Adjunta la identificación para procesar los datos.");
       return;
     }
+    const request = new AbortController();
+    identityRead.current = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(60000)]);
     setError(""); setReadBusy(true);
     try {
       const body = new FormData();
-      const file = minorMode ? files.minor_credential! : files.ine_front!;
       let image = file;
       if (file.type === "application/pdf") {
         const { renderRegistrationPdf } = await import("./renderRegistrationPdf");
-        const pages = await renderRegistrationPdf(file, AbortSignal.timeout(60000), 1);
+        const pages = await renderRegistrationPdf(file, signal, 1);
         if (!pages.length) throw new Error("El PDF no contiene páginas.");
-        image = await (await fetch(pages[0])).blob();
+        image = await (await fetch(pages[0], {signal})).blob();
       }
       body.append(minorMode ? "minor_credential" : "ine_front", image, "documento.jpg");
       body.append("document_type", minorMode ? "minor" : "auto");
-      const response = await fetch(API_URL + "/player-enrollments/public/" + encodeURIComponent(invitation) + "/extract-identity/", {method:"POST", body, signal:AbortSignal.timeout(60000)});
-      const result = await response.json();
+      const response = await fetch(API_URL + "/player-enrollments/public/" + encodeURIComponent(invitation) + "/extract-identity/", {method:"POST", body, signal});
+      const result = await response.json().catch(() => {
+        signal.throwIfAborted();
+        throw new Error("La lectura no respondió correctamente. Puedes reintentar o capturar los datos manualmente.");
+      });
+      if (request.signal.aborted) return;
       if (!response.ok) throw new Error(result.detail || "No se pudo leer el documento.");
       setExtracted({given_names: result.given_names || "", paternal_surname: result.paternal_surname || "", maternal_surname: result.maternal_surname || ""});
       if (result.birth_date) setBirthDate(result.birth_date);
@@ -214,22 +312,28 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
         if (!result.birth_date) setError("No se encontró la fecha de nacimiento. Agrégala para continuar.");
         return;
       }
-      if (!minorMode && !Object.hasOwn(adultIdentityLabels, result.detected_type)) {
-        setIdentity("unknown"); setChooseIdentity(true);
-        setError("No se pudo identificar el documento. Vuelve a tomar la foto o selecciona el tipo para continuar.");
-        return;
-      }
-      if (!minorMode) { setIdentity(result.detected_type); setChooseIdentity(false); }
       if (result.birth_date && under18(result.birth_date)) {
         setMinorMode(true);
         setError("La fecha leída indica que el jugador es menor. Completa los documentos del menor.");
         return;
       }
+      if (Object.hasOwn(adultIdentityLabels, result.detected_type)) setIdentity(result.detected_type);
+      else if (identity === "unknown") {
+        setError("Selecciona el tipo de documento para continuar o vuelve a tomar la foto.");
+        return;
+      }
       navigate(2);
     } catch (reason) {
-      if (!minorMode) setChooseIdentity(true);
-      setError(reason instanceof Error ? reason.message : "No se pudo leer el documento.");
-    } finally { setReadBusy(false); }
+      if (request.signal.aborted) return;
+      setError(reason instanceof DOMException && reason.name === "TimeoutError"
+        ? "La lectura tardó demasiado. Puedes volver a intentarlo o capturar los datos manualmente."
+        : reason instanceof Error ? reason.message : "No se pudo leer el documento.");
+    } finally {
+      if (identityRead.current === request) {
+        identityRead.current = null;
+        setReadBusy(false);
+      }
+    }
   }
   const [defaults, setDefaults] = useState<Defaults | null>(null);
   const [files, setFiles] = useState<Record<string, Blob | null>>({});
@@ -271,9 +375,9 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
   function attach(kind: string, file: Blob | null) {
     setFiles(current => ({ ...current, [kind]: file }));
     if (kind === "minor_credential" || kind === "ine_front") {
-
+      cancelIdentityRead();
       setExtracted({given_names: "", paternal_surname: "", maternal_surname: ""}); setDocumentAge(""); setExtractedCurp("");
-      if (kind === "ine_front") { setBirthDate(""); setIdentity("unknown"); setChooseIdentity(false); }
+      if (kind === "ine_front") { setBirthDate(""); setIdentity("unknown"); }
     }
     if (file && file.size <= ENROLLMENT_FILE_MAX_BYTES) clearIssue(kind);
   }
@@ -281,7 +385,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
   const documentKinds = (minorMode || minor) ? ["minor_credential", "guardian_ine_front"] : ["ine_front"];
   const signatureKind = minor ? 'guardian_signature' : 'player_signature';
   const required = paperFlow ? ["player_photo", ...documentKinds] : ["player_photo", signatureKind, ...documentKinds];
-  function navigate(next: number) { setError(""); setFieldErrors({}); setStep(next); if (content.current) content.current.scrollTop = 0; }
+  function navigate(next: number) { cancelIdentityRead(); setError(""); setFieldErrors({}); setStep(next); if (content.current) content.current.scrollTop = 0; }
   function identityErrors() {
     const issues = documentErrors(documentKinds, files, labels);
     if (!minorMode && identity === "unknown") return {ine_front: "Selecciona el tipo de documento o vuelve a procesarlo.", ...issues};
@@ -341,7 +445,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
       }
       if (paperFlow && files.player_photo && files.ine_front) setPaperData({
         name: [form.get("given_names"), form.get("paternal_surname"), form.get("maternal_surname")].join(" "),
-        phone: String(form.get("phone") || ""), photo: URL.createObjectURL(files.player_photo), ine: URL.createObjectURL(files.ine_front),
+        phone: String(form.get("phone") || ""), photo: files.player_photo, identity: files.ine_front, folio: body.folio,
       });
       setDone(true);
     } catch (err) { setError(err instanceof Error ? err.message : "No se pudo guardar."); }
@@ -352,15 +456,9 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
   </Label></EnrollmentField>;
   return <main className={`enrollment-page public-enrollment-wizard${embedded ? ' enrollment-wizard-embedded' : ''}`}>
     <div className="enrollment-public-brand no-print"><EnrollmentBrand /></div>
-    {done ? <Card as="section" className="registration-sheet"><div className="no-print"><h1>Inscripción recibida</h1><p>La inscripción está pendiente de validación.</p>
-      {paperData && <Button type="button" onClick={() => window.print()}>Imprimir hoja para firma</Button>}</div>
-      {paperData && <section className="enrollment-paper-signature"><h1>Hoja de inscripción</h1><p><strong>Nombre:</strong> {paperData.name}</p><p><strong>Fecha de nacimiento:</strong> {birthDate}</p>
-        <p><strong>Equipo:</strong> {defaults?.team} · <strong>Torneo:</strong> {defaults?.tournament}</p><p><strong>Teléfono:</strong> {paperData.phone || "No registrado"}</p>
-        <div style={{display:"flex",gap:20,alignItems:"start"}}>
-          <img src={paperData.photo} alt="Foto del jugador" style={{width:120,maxHeight:160,objectFit:"contain"}} />
-          <img src={paperData.ine} alt="Documento de identidad" style={{width:240,maxHeight:160,objectFit:"contain"}} />
-        </div>
-        <Terms items={defaults?.terms || []} /><p style={{marginTop:60}}>________________________________<br/>Firma del jugador</p></section>}
+    {done ? <Card as="section" className="registration-sheet">
+      <div className="no-print"><h1>Inscripción recibida</h1><p>La inscripción está pendiente de validación.</p></div>
+      {paperData && <PaperEnrollmentSheet data={paperData} birthDate={birthDate} defaults={defaults} />}
     </Card> :
       <Card as="form" className="registration-sheet enrollment-wizard-sheet" onSubmit={submit} noValidate onChange={(event: React.FormEvent<HTMLFormElement>) => {
         const input = event.target;
@@ -380,28 +478,26 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
               {consent}
             </section>
             <section hidden={step !== 1}>
-              <div className="enrollment-wizard-person-switch"><Button type="button" className="primary" onClick={() => { setMinorMode(value => !value); setBirthDate(""); setIdentity("unknown"); setChooseIdentity(false); setError(""); }}>{minorMode ? "Registrar adulto" : "Registrar menor de edad"}</Button></div>
+              <div className="enrollment-wizard-person-switch"><Button type="button" className="primary" onClick={() => { cancelIdentityRead(); setMinorMode(value => !value); setBirthDate(""); setIdentity("unknown"); setError(""); }}>{minorMode ? "Registrar adulto" : "Registrar menor de edad"}</Button></div>
               {minorMode && <p>Adjunta el documento del menor y el frente del INE del padre o tutor. El documento del menor se enviará a OpenAI para leer los datos visibles; revísalos y corrígelos antes de guardar.</p>}
-              {!minorMode && !minor && <div className="enrollment-wizard-uploads">
-                <EnrollmentField name="player_photo" error={fieldErrors.player_photo}><Upload label="Selfie del jugador" photo onChange={file => attach("player_photo", file)} onProcessing={value => processing("player_photo", value)} /></EnrollmentField>
-              </div>}
               <div className="enrollment-wizard-identity-fields">
               {minorMode && <EnrollmentField name="birth_date" error={fieldErrors.birth_date}><EnrollmentDatePicker label="Fecha de nacimiento" name="birth_date" required birthday forceNative={embedded} value={birthDate} max={maxDate} invalid={!!fieldErrors.birth_date} describedBy={fieldErrors.birth_date ? 'enrollment-error-birth_date' : undefined} onChange={value => { setBirthDate(value); if (!birthDateError(value, maxDate)) clearIssue('birth_date'); }} /></EnrollmentField>}
-              {!minorMode && chooseIdentity && <Label>Tipo de documento<NativeSelect value={identity} onChange={event => setIdentity(event.target.value)}>
+              {!minorMode && files.ine_front && <Label>Tipo de documento<NativeSelect value={identity} disabled={readBusy} onChange={event => setIdentity(event.target.value)}>
                 <option value="unknown">Selecciona el tipo</option>
                 {Object.entries(adultIdentityLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </NativeSelect></Label>}
               </div>
               {<div className="enrollment-wizard-uploads">{documentKinds.map(item =>
-                <EnrollmentField key={item + kind} name={item} error={fieldErrors[item]}><Upload label={item === "ine_front" ? "Documento de identidad" : labels[item]} scanner={item === "ine_front"}
+                <EnrollmentField key={item} name={item} error={fieldErrors[item]}><Upload label={item === "ine_front" ? "Documento de identidad" : labels[item]} scanner={item === "ine_front"}
                   onChange={file => attach(item, file)} onProcessing={value => processing(item, value)} /></EnrollmentField>)}</div>}
               {(minorMode || !minor) && <Button type="button" disabled={readBusy || processingPhoto} onClick={() => void readIdentity()}>{readBusy ? "Procesando datos…" : minorMode ? "Procesar documento del menor" : "Procesar documento"}</Button>}
-              {chooseIdentity && !minorMode && <Button type="button" disabled={identity === "unknown"} onClick={() => navigate(2)}>Continuar con selección manual</Button>}
+              {readBusy && <Button type="button" onClick={cancelIdentityRead}>Cancelar lectura</Button>}
+              {files.ine_front && !minorMode && <Button type="button" disabled={identity === "unknown" || processingPhoto} onClick={() => navigate(2)}>Continuar con selección manual</Button>}
               {minorMode && documentAge && <p>Edad indicada en el documento: {documentAge}. Verifica que sea correcta.</p>}
             </section>
             <section hidden={step !== 2}>
               <div className="enrollment-wizard-player">
-                {!paperFlow && <EnrollmentField name="player_photo" error={fieldErrors.player_photo}><Upload label="Selfie del jugador" photo onChange={file => attach("player_photo", file)} onProcessing={value => processing("player_photo", value)} /></EnrollmentField>}
+                <EnrollmentField name="player_photo" error={fieldErrors.player_photo}><Upload label="Selfie del jugador" photo onChange={file => attach("player_photo", file)} onProcessing={value => processing("player_photo", value)} /></EnrollmentField>
                 <div className="player-fields">
                   <EnrollmentField name="given_names" full error={fieldErrors.given_names}><Label>Nombre(s)<Input {...accessibility('given_names')} name="given_names" key={extracted.given_names} defaultValue={extracted.given_names} required maxLength={80} autoComplete="given-name" disabled={step !== 2} /></Label></EnrollmentField>
                   <EnrollmentField name="paternal_surname" error={fieldErrors.paternal_surname}><Label>Apellido paterno<Input {...accessibility('paternal_surname')} name="paternal_surname" key={extracted.paternal_surname} defaultValue={extracted.paternal_surname} required maxLength={80} autoComplete="family-name" disabled={step !== 2} /></Label></EnrollmentField>

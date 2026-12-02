@@ -25,9 +25,14 @@
   .enrollment-page .local-enrollment-dialog .local-enrollment-finish button[data-slot="button"] { width:100%;min-width:0; }
 }
 
+.enrollment-paper-images { display:flex; flex-wrap:wrap; gap:20px; align-items:flex-start; }
+.enrollment-paper-images img { max-width:100%; height:auto; max-height:160px; object-fit:contain; }
+.enrollment-page .enrollment-paper-signature-line { max-width:100%; width:230px; margin-top:60px; padding-top:4px; border-top:1px solid currentColor; }
+
 @media print {
   .enrollment-admin-layout:has(.enrollment-paper-signature) > :not(.local-enrollment-dialog) { display:none !important; }
   .local-enrollment-dialog:has(.enrollment-paper-signature) { display:block !important; position:static; width:auto; max-width:none; height:auto; max-height:none; margin:0; padding:0; border:0; overflow:visible; }
   .local-enrollment-dialog:has(.enrollment-paper-signature) .local-enrollment-header { display:none !important; }
   .local-enrollment-dialog:has(.enrollment-paper-signature) .local-enrollment-content { display:block; height:auto; max-height:none; overflow:visible; }
+  .public-enrollment-wizard:has(.enrollment-paper-signature) { min-height:0; }
 }
