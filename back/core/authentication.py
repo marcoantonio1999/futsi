@@ -19,6 +19,8 @@ class ExpiringTokenAuthentication(TokenAuthentication):
 
     def authenticate(self, request):
         result = super().authenticate(request)
+        if request.path_info == "/api/app-errors/" and request.method == "POST":
+            return result
         if result and "player_enrollments_only" in (result[0].section_permissions or []):
             allowed = request.path_info.startswith("/api/player-enrollments/") or request.path_info in {"/api/auth/me/", "/api/auth/logout/"}
             if not allowed:

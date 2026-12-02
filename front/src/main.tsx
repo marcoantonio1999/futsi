@@ -1,5 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
+import { reportBrowserError } from "./appErrors";
 import "./styles.css";
 import { isEnrollmentAdminHash } from "./features/enrollments/enrollmentHistory";
 
@@ -38,6 +39,10 @@ class AppErrorBoundary extends React.Component<{ children: React.ReactNode }, { 
     return { error };
   }
 
+  componentDidCatch(error: Error) {
+    reportBrowserError(error, "render");
+  }
+
   render() {
     if (this.state.error) {
       return (
@@ -59,6 +64,9 @@ class AppErrorBoundary extends React.Component<{ children: React.ReactNode }, { 
     return this.props.children;
   }
 }
+
+window.addEventListener("error", (event) => reportBrowserError(event.error, "runtime"));
+window.addEventListener("unhandledrejection", (event) => reportBrowserError(event.reason, "promise"));
 
 createRoot(document.getElementById("root")!).render(
   <AppErrorBoundary>

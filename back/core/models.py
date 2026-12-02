@@ -5,6 +5,7 @@ from django.conf import settings
 from django.contrib.auth.models import AbstractUser
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from core.app_error_models import AppErrorLog
 from core.bulk_models import WhatsAppBulkCampaign, WhatsAppBulkRecipient, WhatsAppBulkReceipt
 from core.document_models import WhatsAppChannelDocument
 from core.exam_models import RecruitmentExam, RecruitmentExamAttempt, RecruitmentProfile, RecruitmentApplication
