@@ -15,7 +15,7 @@ import "./enrollmentSelects.css";
 import "./enrollmentValidation.css";
 import "./localEnrollment.css";
 import "../../components/ui/enrollment-ui.css";
-import { birthDateError, documentErrors, playerFieldErrors, type EnrollmentErrors } from './enrollmentValidation';
+import { adultIdentityLabels, birthDateError, documentErrors, playerFieldErrors, type EnrollmentErrors } from './enrollmentValidation';
 import { PrintableDelegate } from "./PrintableDelegate";
 import { EnrollmentBrand } from "./EnrollmentBrand";
 import { WhatsAppIcon } from "./WhatsAppIcon";
@@ -214,7 +214,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
         if (!result.birth_date) setError("No se encontró la fecha de nacimiento. Agrégala para continuar.");
         return;
       }
-      if (!minorMode && !["ine", "passport", "military_card", "driver_license", "curp"].includes(result.detected_type)) {
+      if (!minorMode && !Object.hasOwn(adultIdentityLabels, result.detected_type)) {
         setIdentity("unknown"); setChooseIdentity(true);
         setError("No se pudo identificar el documento. Vuelve a tomar la foto o selecciona el tipo para continuar.");
         return;
@@ -388,8 +388,8 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
               <div className="enrollment-wizard-identity-fields">
               {minorMode && <EnrollmentField name="birth_date" error={fieldErrors.birth_date}><EnrollmentDatePicker label="Fecha de nacimiento" name="birth_date" required birthday forceNative={embedded} value={birthDate} max={maxDate} invalid={!!fieldErrors.birth_date} describedBy={fieldErrors.birth_date ? 'enrollment-error-birth_date' : undefined} onChange={value => { setBirthDate(value); if (!birthDateError(value, maxDate)) clearIssue('birth_date'); }} /></EnrollmentField>}
               {!minorMode && chooseIdentity && <Label>Tipo de documento<NativeSelect value={identity} onChange={event => setIdentity(event.target.value)}>
-                <option value="unknown">Selecciona el tipo</option><option value="ine">INE</option><option value="passport">Pasaporte</option><option value="military_card">Cartilla</option>
-                <option value="driver_license">Licencia de conducir</option><option value="curp">CURP</option>
+                <option value="unknown">Selecciona el tipo</option>
+                {Object.entries(adultIdentityLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               </NativeSelect></Label>}
               </div>
               {<div className="enrollment-wizard-uploads">{documentKinds.map(item =>

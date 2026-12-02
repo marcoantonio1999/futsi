@@ -6,6 +6,7 @@ import { autoCropIdentity } from "./autoCropIdentity";
 import { DocumentZoom } from "./DocumentZoom";
 import { EnrollmentPdfPreview } from "./EnrollmentPdfPreview";
 import { EnrollmentRegistrationSheet } from "./EnrollmentRegistrationSheet";
+import { adultIdentityLabels } from "./enrollmentValidation";
 import "./enrollmentApproval.css";
 import "./identityCrop.css";
 type Doc = { id: number; kind: string };
@@ -264,7 +265,7 @@ export function EnrollmentApproval({
                 ["Teléfono adicional", selected.phone_secondary || "—"],
                 ["Tutor", selected.guardian_name || "—"],
                 ...(selected.identity_type === "minor" ? [["CURP", selected.curp_text || "No registrada"]] : []),
-                ["Identificación", selected.identity_type],
+                ["Identificación", adultIdentityLabels[selected.identity_type] ?? selected.identity_type],
                 ["Referencia de pago", selected.payment_reference || "—"],
                 [
                   "Documentos declarados",

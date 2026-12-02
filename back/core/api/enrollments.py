@@ -38,12 +38,13 @@ from core.services.player_sanctions import enrollment_sanctions, assert_withdraw
 
 logger = logging.getLogger(__name__)
 ENROLLMENT_FILE_MAX_BYTES = 20_000_000
-ADULT_IDENTITY_TYPES = ("ine", "passport", "military_card", "driver_license", "curp")
+ADULT_IDENTITY_TYPES = ("ine", "passport", "military_card", "driver_license", "migration_form_1", "migration_form_2", "curp")
 DETECTED_IDENTITY_TYPES = (*ADULT_IDENTITY_TYPES, "unknown")
 AUTO_IDENTITY_INSTRUCTIONS = (
-    "Identifica el documento como ine, passport, military_card, driver_license (licencia de conducir) o curp; "
-    "usa unknown si no hay certeza. Extrae nombres, apellidos y fecha de nacimiento visibles. "
-    "En una licencia no confundas nacimiento con expedición, vigencia o vencimiento. "
+    "Identifica el documento como ine, passport, military_card, driver_license (licencia de conducir), "
+    "migration_form_1 (Forma Migratoria 1 o FM1), migration_form_2 (Forma Migratoria 2 o FM2) o curp. "
+    "Distingue las formas migratorias por el título o clave del documento, no por el folio. Usa unknown si no hay certeza. "
+    "Extrae nombres, apellidos y fecha de nacimiento visibles. No confundas nacimiento con expedición, vigencia o vencimiento. "
 )
 
 
