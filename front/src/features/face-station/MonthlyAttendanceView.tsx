@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Banknote, CheckCircle2, ChevronRight, Images, Minus, Search, ShieldCheck, UserPlus, UserRound, UsersRound, XCircle } from "lucide-react";
+import { Banknote, CheckCircle2, ChevronRight, Images, Minus, Pencil, Search, ShieldCheck, UserPlus, UserRound, UsersRound, XCircle } from "lucide-react";
 import { stationApi, toQuery } from "./api";
-import { EmptyState, FilterChip, LoadingState, MetricCard, panelClass } from "./components";
+import { Button, EmptyState, FilterChip, LoadingState, MetricCard, panelClass } from "./components";
 import { compactNumber, currency, currentMonth, dateLabel, dateTimeDateLabel, identityTypeLabel, monthLabel } from "./format";
 import { useDebouncedValue, useInfiniteTrigger } from "./hooks";
-import type { DetectionTarget, MonthlyAttendanceRow, MonthlyResponse, MonthlySummary, QuickStudentResponse, ToastMessage, UnknownAttendance } from "./types";
+import type { DetectionTarget, MonthlyAttendanceRow, MonthlyResponse, MonthlySummary, QuickStudentResponse, RegisteredPersonRenameResponse, ToastMessage, UnknownAttendance } from "./types";
 import { QuickStudentModal } from "./QuickStudentModal";
+import { RegisteredPersonNameModal } from "./RegisteredPersonNameModal";
 
 const MONTHLY_BATCH_SIZE = 48;
 const FINANCIAL_BATCH_SIZE = 12;
@@ -16,14 +17,18 @@ type RegistrationSource = Pick<UnknownAttendance, "subject_id" | "temporary_name
 const emptySummary: MonthlySummary = { people: 0, known: 0, unknown: 0, attendance_days: 0 };
 
 export function MonthlyAttendanceView({
+  initialMonth,
+  initialKind,
   onOpenDetail,
   onNotify,
 }: {
+  initialMonth?: string;
+  initialKind?: MonthlyKind;
   onOpenDetail: (target: DetectionTarget) => void;
   onNotify: (text: string, tone?: ToastMessage["tone"]) => void;
 }) {
-  const [month, setMonth] = useState(currentMonth());
-  const [kind, setKind] = useState<MonthlyKind>("all");
+  const [month, setMonth] = useState(() => initialMonth || currentMonth());
+  const [kind, setKind] = useState<MonthlyKind>(initialKind || "all");
   const [search, setSearch] = useState("");
   const query = useDebouncedValue(search.trim());
   const [rows, setRows] = useState<MonthlyAttendanceRow[]>([]);
@@ -41,6 +46,10 @@ export function MonthlyAttendanceView({
     personType: QuickPersonType;
   } | null>(null);
   const [creatingPerson, setCreatingPerson] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<MonthlyAttendanceRow | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState("");
+  const [financialRevision, setFinancialRevision] = useState(0);
   const requestId = useRef(0);
 
   const loadFirstPage = useCallback(async () => {
@@ -144,6 +153,44 @@ export function MonthlyAttendanceView({
     }
   }
 
+  async function renameRegisteredPerson(name: string) {
+    if (!renameTarget || renaming) return;
+    const personKey = renameTarget.subject_kind === "known"
+      ? renameTarget.subject_key
+      : renameTarget.linked_person_key;
+    if (!personKey) return;
+    setRenaming(true);
+    setRenameError("");
+    try {
+      const updated = await stationApi<RegisteredPersonRenameResponse>(
+        `/api/people/${encodeURIComponent(personKey)}/name`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ name }),
+        },
+      );
+      setRows((current) => current.map((row) => {
+        const rowPersonKey = row.subject_kind === "known"
+          ? row.subject_key
+          : row.linked_person_key;
+        return rowPersonKey === personKey ? { ...row, name: updated.name } : row;
+      }));
+      setRenameTarget(null);
+      setFinancialRevision((current) => current + 1);
+      onNotify(
+        updated.sync_pending
+          ? `Nombre actualizado a ${updated.name}; la sincronización central continuará en segundo plano.`
+          : `Nombre actualizado a ${updated.name}.`,
+      );
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "No se pudo corregir el nombre registrado.";
+      setRenameError(message);
+      onNotify(message, "error");
+    } finally {
+      setRenaming(false);
+    }
+  }
+
   const monthlyFeeValue = Number(monthlyFeeDraft);
   const monthlyFeeIsValid = Boolean(monthlyFeeDraft.trim())
     && Number.isFinite(monthlyFeeValue)
@@ -154,40 +201,39 @@ export function MonthlyAttendanceView({
     <div>
       <header className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="text-[9px] font-extrabold uppercase tracking-widest text-emerald-700">Historial de asistencia</p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-zinc-900">Resumen mensual por persona</h1>
-          <p className="mt-1 text-xs text-zinc-500">Cada persona cuenta una sola vez por día, sin importar cuántas apariciones tenga.</p>
+          <p className="text-xs font-medium text-muted-foreground">Historial de asistencia</p>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-zinc-900">Resumen mensual por persona</h1>
         </div>
-        <label className="text-[9px] font-extrabold uppercase tracking-wider text-zinc-500">Mes
+        <label className="text-xs font-medium text-zinc-500">Mes
           <input className="mt-1.5 block min-h-10 rounded-lg border border-zinc-200 bg-white px-3 text-xs font-semibold text-zinc-700 shadow-sm" type="month" value={month} onChange={(event) => setMonth(event.target.value || month)} />
         </label>
       </header>
 
-      <section className="mb-4 overflow-hidden rounded-2xl border border-emerald-800 bg-gradient-to-br from-zinc-950 via-emerald-950 to-emerald-800 text-white shadow-sm" aria-label="Ingreso mensual esperado">
+      <section className={`${panelClass} mb-4`} aria-label="Ingreso mensual esperado">
         <div className="grid gap-4 p-4 sm:p-5 lg:grid-cols-[minmax(0,1fr)_minmax(340px,0.65fr)] lg:items-center">
           <div className="flex items-start gap-3">
-            <span className="mt-0.5 grid size-10 shrink-0 place-items-center rounded-xl border border-white/15 bg-white/10 text-emerald-200">
+            <span className="mt-0.5 grid size-10 shrink-0 place-items-center rounded-lg border border-emerald-100 bg-emerald-50 text-emerald-700">
               <Banknote size={21} />
             </span>
             <div>
-              <p className="text-[9px] font-extrabold uppercase tracking-[0.18em] text-emerald-200">Ingreso mensual esperado</p>
-              <p className="mt-1 text-3xl font-black tracking-tight tabular-nums sm:text-4xl">{currency(summary.expected_revenue)}</p>
-              <p className="mt-1.5 text-[11px] text-emerald-100/80">
+              <p className="text-xs font-medium text-muted-foreground">Ingreso mensual esperado</p>
+              <p className="mt-1 text-3xl font-semibold tracking-tight tabular-nums">{currency(summary.expected_revenue)}</p>
+              <p className="mt-1.5 text-xs text-muted-foreground">
                 {compactNumber(summary.expected_payers)} identidades ya generan cuota en {monthLabel(month)}.
               </p>
-              <p className="mt-1 text-[9px] text-white/55">
+              <p className="mt-1 text-[11px] leading-5 text-muted-foreground">
                 Registrados desde su {registeredMinimumAttendanceDays === 1 ? "primera asistencia" : `${registeredMinimumAttendanceDays}.ª asistencia`}; desconocidos al acumular {unknownMinimumAttendanceDays} días. Incluye {compactNumber(summary.payment_missing)} alumnos con pago pendiente.
               </p>
             </div>
           </div>
-          <div className="rounded-xl border border-white/15 bg-white/10 p-3.5 backdrop-blur-sm">
-            <label className="text-[9px] font-extrabold uppercase tracking-wider text-emerald-100" htmlFor="monthly-fee-amount">Cuota mensual por identidad</label>
+          <div className="rounded-lg border border-border bg-muted/40 p-3.5">
+            <label className="text-xs font-medium text-foreground" htmlFor="monthly-fee-amount">Cuota mensual por identidad</label>
             <div className="mt-2 flex flex-col gap-2 sm:flex-row">
               <span className="relative block flex-1">
                 <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm font-bold text-zinc-500">$</span>
                 <input
                   id="monthly-fee-amount"
-                  className="min-h-10 w-full rounded-lg border border-white/20 bg-white pl-7 pr-12 text-sm font-bold tabular-nums text-zinc-900 outline-none transition focus:border-emerald-300 focus:ring-2 focus:ring-emerald-300/30"
+                  className="min-h-10 w-full rounded-md border border-input bg-card pl-7 pr-12 text-sm font-medium tabular-nums text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                   type="number"
                   min="0"
                   max="1000000"
@@ -198,21 +244,22 @@ export function MonthlyAttendanceView({
                 />
                 <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[9px] font-extrabold text-zinc-400">MXN</span>
               </span>
-              <button
-                className="min-h-10 rounded-lg bg-emerald-400 px-4 text-[10px] font-extrabold text-emerald-950 shadow-sm transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:bg-white/15 disabled:text-white/45"
+              <Button tone="primary"
+                className="min-h-10"
                 type="button"
                 disabled={savingMonthlyFee || !monthlyFeeIsValid || monthlyFeeValue === monthlyFee}
                 onClick={() => void saveMonthlyFee()}
               >
                 {savingMonthlyFee ? "Guardando..." : "Guardar cuota"}
-              </button>
+              </Button>
             </div>
-            <p className="mt-2 text-[9px] leading-relaxed text-emerald-100/65">La cuota predeterminada es $1,000 MXN y puedes cambiarla sin detener las cámaras.</p>
+            <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">La cuota predeterminada es $1,000 MXN y puedes cambiarla sin detener las cámaras.</p>
           </div>
         </div>
       </section>
 
       <MonthlyFinancialBreakdown
+        key={financialRevision}
         month={month}
         onOpenDetail={onOpenDetail}
       />
@@ -250,11 +297,21 @@ export function MonthlyAttendanceView({
                     key={`${row.subject_kind}:${row.subject_key}`}
                     row={row}
                     month={month}
-                    onOpen={() => onOpenDetail({ scope: "month", kind: row.subject_kind, subjectKey: row.subject_key, month })}
+                    onOpen={() => onOpenDetail({
+                      scope: "month",
+                      kind: row.subject_kind,
+                      subjectKey: row.subject_key,
+                      month,
+                      includeAllCrops: true,
+                    })}
                     onRegisterNew={(personType) => setRegistrationTarget({
                       row: { subject_id: row.subject_key, temporary_name: row.name },
                       personType,
                     })}
+                    onRename={() => {
+                      setRenameError("");
+                      setRenameTarget(row);
+                    }}
                   />
                 ))}
               </tbody>
@@ -270,6 +327,19 @@ export function MonthlyAttendanceView({
           saving={creatingPerson}
           onClose={() => !creatingPerson && setRegistrationTarget(null)}
           onConfirm={(fullName, cropId) => void createPerson(fullName, cropId)}
+        />
+      ) : null}
+      {renameTarget ? (
+        <RegisteredPersonNameModal
+          currentName={renameTarget.name}
+          saving={renaming}
+          error={renameError}
+          onClose={() => {
+            if (renaming) return;
+            setRenameError("");
+            setRenameTarget(null);
+          }}
+          onSave={(name) => void renameRegisteredPerson(name)}
         />
       ) : null}
     </div>
@@ -396,33 +466,29 @@ function MonthlyFinancialSection({
 
   const accentClasses = accent === "emerald"
     ? {
-        border: "border-emerald-200",
         icon: "bg-emerald-100 text-emerald-800",
         total: "text-emerald-800",
-        header: "from-emerald-50 to-white",
       }
     : {
-        border: "border-violet-200",
         icon: "bg-violet-100 text-violet-800",
         total: "text-violet-800",
-        header: "from-violet-50 to-white",
       };
 
   return (
-    <article className={`overflow-hidden rounded-2xl border bg-white shadow-sm ${accentClasses.border}`}>
-      <header className={`flex items-center justify-between gap-3 border-b border-zinc-100 bg-gradient-to-r px-4 py-3.5 ${accentClasses.header}`}>
+    <article className={panelClass}>
+      <header className="flex items-center justify-between gap-3 border-b border-border px-4 py-3.5">
         <div className="flex min-w-0 items-center gap-2.5">
-          <span className={`grid size-9 shrink-0 place-items-center rounded-xl ${accentClasses.icon}`}>
+          <span className={`grid size-9 shrink-0 place-items-center rounded-md ${accentClasses.icon}`}>
             {kind === "known" ? <ShieldCheck size={18} /> : <UserRound size={18} />}
           </span>
           <div className="min-w-0">
-            <h3 className="text-sm font-extrabold text-zinc-900">{title}</h3>
-            <p className="truncate text-[9px] text-zinc-500">{compactNumber(summary.people)} personas · {detail}</p>
+            <h3 className="text-sm font-semibold text-zinc-900">{title}</h3>
+            <p className="truncate text-[11px] text-zinc-500">{compactNumber(summary.people)} personas · {detail}</p>
           </div>
         </div>
         <div className="shrink-0 text-right">
-          <p className="text-[8px] font-extrabold uppercase tracking-wider text-zinc-400">Total de la sección</p>
-          <strong className={`block text-xl font-black tabular-nums ${accentClasses.total}`}>{currency(summary.expected_revenue)}</strong>
+          <p className="text-[11px] font-medium text-zinc-500">Total de la sección</p>
+          <strong className={`block text-xl font-semibold tabular-nums ${accentClasses.total}`}>{currency(summary.expected_revenue)}</strong>
         </div>
       </header>
 
@@ -444,7 +510,13 @@ function MonthlyFinancialSection({
                   key={`${kind}:${row.subject_key}`}
                   row={row}
                   month={month}
-                  onOpen={() => onOpenDetail({ scope: "month", kind: row.subject_kind, subjectKey: row.subject_key, month })}
+                  onOpen={() => onOpenDetail({
+                    scope: "month",
+                    kind: row.subject_kind,
+                    subjectKey: row.subject_key,
+                    month,
+                    includeAllCrops: true,
+                  })}
                 />
               ))}
             </tbody>
@@ -542,11 +614,13 @@ function MonthlyRow({
   month,
   onOpen,
   onRegisterNew,
+  onRename,
 }: {
   row: MonthlyAttendanceRow;
   month: string;
   onOpen: () => void;
   onRegisterNew: (personType: QuickPersonType) => void;
+  onRename: () => void;
 }) {
   const known = row.subject_kind === "known";
   const linked = !known && Boolean(row.linked_person_key);
@@ -622,6 +696,16 @@ function MonthlyRow({
           >
             <Images size={12} /> Recortes <ChevronRight size={11} />
           </button>
+          {known || linked ? (
+            <button
+              className="inline-flex min-h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-2.5 text-[9px] font-bold text-zinc-700 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+              onClick={onRename}
+              type="button"
+              aria-label={`Corregir nombre de ${row.name}`}
+            >
+              <Pencil size={12} /> Corregir nombre
+            </button>
+          ) : null}
           {canRegister ? (
             <>
               <button

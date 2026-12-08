@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Ban, CalendarCheck2, Check, CheckSquare2, ChevronRight, EyeOff, GitMerge, Link2, LoaderCircle, Moon, Search, Square, UserPlus, X } from "lucide-react";
+import { Ban, CalendarCheck2, Check, CheckSquare2, ChevronRight, EyeOff, GitMerge, Link2, LoaderCircle, Search, Square, UserPlus, X } from "lucide-react";
 import { stationApi } from "./api";
 import { Button, EmptyState, LoadingState, MetricCard, SectionHeading, panelClass } from "./components";
-import { compactNumber, localTime, normalizeSearch, todayLocal } from "./format";
+import { compactNumber, localTime, normalizeSearch, todayLocal, yesterdayLocal } from "./format";
 import { useInfiniteTrigger } from "./hooks";
 import type { DailyDashboard, DetectionTarget, PersonOption, QuickStudentResponse, ToastMessage, UnknownAttendance, UnknownIgnoreResponse, UnknownMergeResponse } from "./types";
 import { IgnoredUnknownsModal } from "./IgnoredUnknownsModal";
@@ -20,7 +20,7 @@ type CropRejectionResponse = {
 };
 
 export function DailyAttendanceView({ onOpenDetail, onNotify }: { onOpenDetail: (target: DetectionTarget) => void; onNotify: (text: string, tone?: ToastMessage["tone"]) => void }) {
-  const [selectedDate, setSelectedDate] = useState(todayLocal());
+  const [selectedDate, setSelectedDate] = useState(yesterdayLocal());
   const [dashboard, setDashboard] = useState<DailyDashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -188,7 +188,7 @@ export function DailyAttendanceView({ onOpenDetail, onNotify }: { onOpenDetail: 
       });
       onNotify(
         ignored
-          ? `${result.count} ${result.count === 1 ? "persona quedó excluida" : "personas quedaron excluidas"} de la asistencia. FaceGuard seguirá descartando sus apariciones.`
+          ? `${result.count} ${result.count === 1 ? "persona quedó excluida" : "personas quedaron excluidas"} de la asistencia. Futsi Asistencia seguirá descartando sus apariciones.`
           : `${rows[0].temporary_name} volvió a la lista y recuperó su historial.`,
       );
       if (ignored) {
@@ -273,24 +273,13 @@ export function DailyAttendanceView({ onOpenDetail, onNotify }: { onOpenDetail: 
     <div>
       <header className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="text-[9px] font-extrabold uppercase tracking-widest text-emerald-700">Consolidado diario</p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-zinc-900">Asistencia y desconocidos</h1>
-          <p className="mt-1 text-xs text-zinc-500">Información local disponible incluso cuando falle internet.</p>
+          <p className="text-xs font-medium text-muted-foreground">Consolidado diario</p>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-zinc-900">Asistencia y desconocidos</h1>
         </div>
-        <label className="text-[9px] font-extrabold uppercase tracking-wider text-zinc-500">Fecha
+        <label className="text-xs font-medium text-zinc-500">Fecha
           <input className="mt-1.5 block min-h-10 rounded-lg border border-zinc-200 bg-white px-3 text-xs font-semibold text-zinc-700 shadow-sm" type="date" value={selectedDate} onChange={(event) => setSelectedDate(event.target.value)} />
         </label>
       </header>
-
-      <div className="mb-4 flex items-start gap-3 rounded-xl border border-violet-200 bg-violet-50 px-4 py-3 text-violet-950">
-        <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-violet-700 text-white"><Moon size={15} /></span>
-        <div>
-          <strong className="block text-xs">Asistencia consolidada durante la noche</strong>
-          <p className="mt-0.5 text-[10px] leading-4 text-violet-800">
-            FaceGuard conserva todos los recortes durante 7 días para auditoría. Al terminar el lote nocturno elige hasta 30 evidencias por persona y día, distribuidas por calidad, cámara y horario; la asistencia y el conteo completo permanecen.
-          </p>
-        </div>
-      </div>
 
       <section className="mb-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4 lg:gap-3.5">
         <MetricCard label="Personas registradas" value={compactNumber(known.length)} detail="Una marca por persona y día o sesión" accent="emerald" />
@@ -302,7 +291,7 @@ export function DailyAttendanceView({ onOpenDetail, onNotify }: { onOpenDetail: 
       {error ? <div className={`${panelClass} mb-4`}><EmptyState error title="No se pudo consultar el día" detail={error} action={<Button onClick={() => void loadDashboard()}>Reintentar</Button>} /></div> : null}
 
       <section className={`${panelClass} mb-6`}>
-        <SectionHeading title="Personas identificadas" description="Foto de referencia, primera aparición y detecciones acumuladas." action={<span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-[9px] font-bold text-emerald-700"><CalendarCheck2 size={13} /> {compactNumber(known.length)} presentes</span>} />
+        <SectionHeading title="Personas identificadas" action={<span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-[9px] font-bold text-emerald-700"><CalendarCheck2 size={13} /> {compactNumber(known.length)} presentes</span>} />
         <div className="station-scrollbar overflow-x-auto">
           {loading && !dashboard ? <LoadingState label="Preparando asistencia del día..." /> : (
             <table className="station-table w-full border-collapse">
@@ -321,7 +310,7 @@ export function DailyAttendanceView({ onOpenDetail, onNotify }: { onOpenDetail: 
                     : isCollaborator ? "Colaborador" : "Alumno";
                   return (
                     <tr key={`${row.person_key}:${row.session_id}`}>
-                      <td><div className="flex min-w-52 items-center gap-2.5"><FallbackImage primary={`/api/images/person/${encodeURIComponent(row.person_key)}`} fallback={`/api/images/presence/${encodeURIComponent(row.person_key)}`} alt="" /><div><strong className="block text-[11px] text-zinc-800">{row.name}</strong><small className="text-[9px] text-zinc-400">{personTypeLabel}</small></div></div></td>
+                      <td><div className="flex min-w-52 items-center gap-2.5"><FallbackImage primary={`/api/dashboard-images/${selectedDate}/person/${encodeURIComponent(row.person_key)}?v=${encodeURIComponent(row.reference_version || row.updated_at || row.last_seen_at)}`} fallback={`/api/dashboard-images/${selectedDate}/presence/${encodeURIComponent(row.person_key)}?v=${encodeURIComponent(String(row.best_crop_id || row.last_seen_at))}`} alt="" /><div><strong className="block text-[11px] text-zinc-800">{row.name}</strong><small className="text-[9px] text-zinc-400">{personTypeLabel}</small></div></div></td>
                       <td>{grouping}</td><td>{row.session_label || "—"}</td><td>{localTime(row.first_seen_at)}</td><td>{localTime(row.last_seen_at)}</td><td>{compactNumber(row.detection_count)}</td>
                       <td><span className={`inline-flex rounded-md px-2 py-1 text-[8px] font-extrabold ${synced ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>{syncLabel}</span></td>
                     </tr>
@@ -528,7 +517,7 @@ export function DailyAttendanceView({ onOpenDetail, onNotify }: { onOpenDetail: 
               <div className="self-center">
                 <strong className="block text-sm text-zinc-900">Este recorte dejará de ser evidencia.</strong>
                 <p className="mt-2 text-[11px] leading-5 text-zinc-500">
-                  No se borrará el archivo de auditoría. FaceGuard recalculará la asistencia y,
+                  No se borrará el archivo de auditoría. Futsi Asistencia recalculará la asistencia y,
                   si no queda evidencia facial válida, la retirará de la lista.
                 </p>
               </div>
@@ -569,7 +558,8 @@ export function DailyAttendanceView({ onOpenDetail, onNotify }: { onOpenDetail: 
 
 function FallbackImage({ primary, fallback, alt }: { primary: string; fallback: string; alt: string }) {
   const [src, setSrc] = useState(primary);
-  return <img className="size-12 rounded-xl border border-zinc-200 bg-zinc-100 object-cover" src={src} alt={alt} onError={() => src !== fallback && setSrc(fallback)} />;
+  useEffect(() => setSrc(primary), [primary]);
+  return <img className="size-12 rounded-xl border border-zinc-200 bg-zinc-100 object-cover" src={src} alt={alt} loading="lazy" decoding="async" onError={() => src !== fallback && setSrc(fallback)} />;
 }
 
 function UnknownCard({
@@ -632,13 +622,21 @@ function UnknownCard({
         : ""
     }`}>
       <img
+        key={`${date}:${row.subject_id}`}
         className="h-full min-h-[132px] w-[88px] bg-zinc-100 object-cover"
-        src={row.best_crop_id
-          ? `/api/crops/${row.best_crop_id}/image`
-          : `/api/images/unknown/${encodeURIComponent(row.subject_id)}?v=${encodeURIComponent(row.last_seen_at)}`}
+        src={`/api/dashboard-images/${date}/unknown/${encodeURIComponent(row.subject_id)}?v=${encodeURIComponent(String(row.best_crop_id || row.last_seen_at))}`}
         alt={row.temporary_name}
         loading="lazy"
         decoding="async"
+        onError={(event) => {
+          const fallback = row.best_crop_id
+            ? `/api/crops/${row.best_crop_id}/image`
+            : `/api/images/unknown/${encodeURIComponent(row.subject_id)}?v=${encodeURIComponent(row.last_seen_at)}`;
+          if (event.currentTarget.dataset.fallback !== "1") {
+            event.currentTarget.dataset.fallback = "1";
+            event.currentTarget.src = fallback;
+          }
+        }}
       />
       <div className="min-w-0 p-3">
         <div className="flex items-start justify-between gap-1.5"><strong className="truncate text-[11px] text-zinc-800">{row.temporary_name}</strong><span className={`shrink-0 rounded-md px-1.5 py-1 text-[7px] font-extrabold ${linked ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-700"}`}>{statusLabel}</span></div>

@@ -104,7 +104,7 @@ export function QuickStudentModal({
               Registrar como nuevo {personLabel}
             </h2>
             <p className="mt-1 max-w-2xl text-xs leading-5 text-zinc-500">
-              Escribe su nombre completo y elige la fotografía que FaceGuard usará para reconocerlo desde ahora.
+              Escribe su nombre completo y elige la fotografía que Futsi Asistencia usará para reconocerlo desde ahora.
             </p>
           </div>
           <button

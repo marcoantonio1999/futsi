@@ -40,7 +40,7 @@ export function UnknownIgnoreModal({
               Excluir {rows.length === 1 ? "esta persona" : `${rows.length} personas`} de la lista
             </h2>
             <p className="mt-1 max-w-2xl text-xs leading-5 text-zinc-500">
-              FaceGuard seguirá reconociendo estas identidades para descartarlas automáticamente, pero ya no registrará su asistencia ni mostrará nuevas detecciones.
+              Futsi Asistencia seguirá reconociendo estas identidades para descartarlas automáticamente, pero ya no registrará su asistencia ni mostrará nuevas detecciones.
             </p>
           </div>
           <button

@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Ban, CalendarDays, Camera, Clock3, Images, LoaderCircle, ScanFace, ShieldAlert, X } from "lucide-react";
-import { stationApi, toQuery } from "./api";
-import { EmptyState, LoadingState, MetricCard } from "./components";
-import { compactNumber, dateLabel, localTime, monthLabel } from "./format";
+import { stationApi } from "./api";
+import { attendancePeriodLabel } from "./attendanceBase";
+import { cropDate, detectionDetailPath, readDetectionDetail } from "./attendanceEvidence";
+import { AttendancePhotoHistory } from "./AttendancePhotoHistory";
+import { EmptyState, LoadingState, MetricCard, ModalCloseButton } from "./components";
+import { compactNumber, dateLabel, dateTimeDateLabel, localTime, monthLabel } from "./format";
 import { useEscape, useInfiniteTrigger } from "./hooks";
 import type { CropEvidence, DetectionDaySummary, DetectionDetail, DetectionTarget } from "./types";
 
 export type { DetectionTarget } from "./types";
-
-const CROP_BATCH_SIZE = 36;
 
 interface CropRejectionResult {
   status: "rejected" | "already_rejected";
@@ -18,27 +19,16 @@ interface CropRejectionResult {
   attendance_removed?: boolean;
 }
 
-function detailPath(target: DetectionTarget, cursor?: string) {
-  const query: Record<string, string | number> = { limit: CROP_BATCH_SIZE };
-  if (target.scope === "month") query.month = target.month;
-  else query.date = target.date;
-  if (target.includeAllCrops) query.include_all = 1;
-  if (cursor) query.cursor = cursor;
-  return `/api/detections/${encodeURIComponent(target.kind)}/${encodeURIComponent(target.subjectKey)}?${toQuery(query)}`;
-}
-
-function cropDate(crop: CropEvidence) {
-  return crop.date || crop.seen_at.slice(0, 10);
-}
-
 export function DetectionModal({
   target,
   onClose,
   onNotify,
+  onEvidenceChanged,
 }: {
   target: DetectionTarget;
   onClose: () => void;
   onNotify: (message: string, tone?: "success" | "error") => void;
+  onEvidenceChanged?: () => void;
 }) {
   const [detail, setDetail] = useState<DetectionDetail | null>(null);
   const [crops, setCrops] = useState<CropEvidence[]>([]);
@@ -47,6 +37,7 @@ export function DetectionModal({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
   const [pageError, setPageError] = useState("");
+  const [attendancePreview, setAttendancePreview] = useState<{ photo: CropEvidence; date: string } | null>(null);
   const [rejectCandidate, setRejectCandidate] = useState<CropEvidence | null>(null);
   const [rejectingCropId, setRejectingCropId] = useState<number | null>(null);
   const [rejectError, setRejectError] = useState("");
@@ -54,7 +45,11 @@ export function DetectionModal({
   const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
   const requestId = useRef(0);
   const loadingMoreRef = useRef(false);
-  useEscape(onClose);
+  const attendanceMode = target.scope === "month" && Boolean(target.onePhotoPerDay);
+  useEscape(() => {
+    if (attendancePreview) setAttendancePreview(null);
+    else onClose();
+  });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -62,12 +57,13 @@ export function DetectionModal({
     loadingMoreRef.current = false;
     setDetail(null);
     setCrops([]);
+    setAttendancePreview(null);
     setNextCursor(null);
     setError("");
     setPageError("");
     setLoading(true);
     setLoadingMore(false);
-    stationApi<DetectionDetail>(detailPath(target), { signal: controller.signal })
+    readDetectionDetail(target, controller.signal)
       .then((payload) => {
         if (id !== requestId.current) return;
         setDetail(payload);
@@ -83,7 +79,7 @@ export function DetectionModal({
         if (id === requestId.current) setLoading(false);
       });
     return () => controller.abort();
-  }, [reloadVersion, target]);
+  }, [attendanceMode, reloadVersion, target]);
 
   const rejectCrop = useCallback(async () => {
     if (!rejectCandidate || rejectingCropId !== null) return;
@@ -99,6 +95,7 @@ export function DetectionModal({
       );
       setRejectCandidate(null);
       setReloadVersion((current) => current + 1);
+      onEvidenceChanged?.();
       if (result.attendance_removed) {
         onNotify("Recorte rechazado. Se retiró la asistencia porque ya no quedó evidencia facial válida.");
       } else if (result.subject_status === "candidate") {
@@ -113,7 +110,7 @@ export function DetectionModal({
     } finally {
       setRejectingCropId(null);
     }
-  }, [onNotify, rejectCandidate, rejectingCropId]);
+  }, [onEvidenceChanged, onNotify, rejectCandidate, rejectingCropId]);
 
   const loadMore = useCallback(async () => {
     if (!nextCursor || loadingMoreRef.current) return;
@@ -122,7 +119,7 @@ export function DetectionModal({
     setLoadingMore(true);
     setPageError("");
     try {
-      const payload = await stationApi<DetectionDetail>(detailPath(target, nextCursor));
+      const payload = await stationApi<DetectionDetail>(detectionDetailPath(target, nextCursor));
       if (id !== requestId.current) return;
       setDetail((current) => current
         ? {
@@ -174,10 +171,16 @@ export function DetectionModal({
   );
   const totalCrops = Number(detail?.total_crops ?? detail?.summary.crops ?? crops.length);
   const isMonth = target.scope === "month";
+  const isPeriod = isMonth && target.monthCount === 6;
+  const periodLabel = isMonth ? attendancePeriodLabel(target.month, target.monthCount || 1) : "";
   const canRejectCrops = target.kind === "unknown"
     && !detail?.subject.linked_person_key
     && ["candidate", "consolidated"].includes(detail?.subject.status || "");
-  const subtitle = target.includeAllCrops
+  const subtitle = attendanceMode
+    ? `${periodLabel} · ${compactNumber(detail?.summary.attendance_days)} días de asistencia`
+    : isPeriod
+    ? `Evidencia conservada de ${periodLabel}, agrupada por día.`
+    : target.includeAllCrops
     ? isMonth
       ? `Todos los recortes conservados de ${monthLabel(target.month)}, incluidos los descartados por calidad.`
       : `Todos los recortes conservados del ${dateLabel(target.date)}, incluidos los descartados por calidad.`
@@ -194,7 +197,7 @@ export function DetectionModal({
       role="presentation"
     >
       <section
-        className="my-auto flex max-h-[94vh] w-full max-w-7xl flex-col overflow-hidden rounded-2xl border border-white/20 bg-zinc-50 shadow-2xl"
+        className="my-auto flex max-h-[calc(100dvh-1.5rem)] w-full max-w-7xl flex-col overflow-hidden rounded-2xl border border-white/20 bg-zinc-50 shadow-2xl sm:max-h-[calc(100dvh-3rem)]"
         role="dialog"
         aria-modal="true"
         aria-labelledby="detection-title"
@@ -203,12 +206,12 @@ export function DetectionModal({
           <div className="min-w-0">
             <p className="flex items-center gap-2 text-[9px] font-extrabold uppercase tracking-widest text-emerald-700">
               {isMonth ? <CalendarDays size={14} /> : <ScanFace size={14} />}
-              {isMonth ? "Evidencia mensual" : "Historial del rostro"}
+              {attendanceMode ? "Historial de asistencia" : isPeriod ? "Evidencia de seis meses" : isMonth ? "Evidencia mensual" : "Historial del rostro"}
             </p>
             <h2 id="detection-title" className="mt-1 truncate text-lg font-bold tracking-tight">
               {detail?.subject.name || "Detalle de detecciones"}
             </h2>
-            <p className="mt-1 text-xs text-zinc-500">{detail ? subtitle : "Cargando recortes guardados..."}</p>
+            <p className="mt-1 text-xs text-zinc-500">{detail ? subtitle : attendanceMode ? "Historial por fecha" : "Cargando recortes guardados..."}</p>
           </div>
           <button
             className="grid size-9 shrink-0 place-items-center rounded-lg border border-zinc-200 bg-white text-zinc-500 hover:bg-zinc-50"
@@ -220,7 +223,7 @@ export function DetectionModal({
           </button>
         </header>
 
-        {detail ? (
+        {detail && !attendanceMode ? (
           <div className="grid grid-cols-2 gap-2 border-b border-zinc-200 bg-zinc-50 p-4 lg:grid-cols-4">
             {isMonth ? (
               <MetricCard
@@ -241,30 +244,45 @@ export function DetectionModal({
             <MetricCard
               accent="violet"
               label="Primera vez"
-              value={isMonth ? dateLabel(detail.summary.first_seen_at?.slice(0, 10)) : localTime(detail.summary.first_seen_at)}
+              className={isMonth ? "station-metric-date" : undefined}
+              value={isMonth ? dateTimeDateLabel(detail.summary.first_seen_at) : localTime(detail.summary.first_seen_at)}
               detail={isMonth ? localTime(detail.summary.first_seen_at) : "Inicio del historial"}
             />
             <MetricCard
               accent="amber"
               label="Última vez"
-              value={isMonth ? dateLabel(detail.summary.last_seen_at?.slice(0, 10)) : localTime(detail.summary.last_seen_at)}
+              className={isMonth ? "station-metric-date" : undefined}
+              value={isMonth ? dateTimeDateLabel(detail.summary.last_seen_at) : localTime(detail.summary.last_seen_at)}
               detail={isMonth ? localTime(detail.summary.last_seen_at) : "Actividad más reciente"}
             />
           </div>
         ) : null}
 
         <div ref={setScrollRoot} className="station-scrollbar min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
-          {loading && !detail && !error ? <LoadingState label="Cargando evidencia local..." /> : null}
+          {loading && !detail && !error ? <LoadingState label={attendanceMode ? "Cargando asistencias…" : "Cargando evidencia local..."} /> : null}
           {error ? <EmptyState error title="No se pudo abrir el historial" detail={error} /> : null}
-          {detail && !crops.length ? (
+          {detail && attendanceMode ? (
+            <AttendancePhotoHistory
+              days={detail.days || []}
+              photos={crops}
+              canReject={canRejectCrops}
+              rejectingCropId={rejectingCropId}
+              onPreview={(photo, date) => setAttendancePreview({ photo, date })}
+              onReject={(photo) => {
+                setRejectError("");
+                setRejectCandidate(photo);
+              }}
+            />
+          ) : null}
+          {detail && !attendanceMode && !crops.length ? (
             <EmptyState
               title="Sin recortes indexados"
               detail={isMonth
-                ? `Esta identidad no tiene evidencia disponible en ${monthLabel(target.month)}.`
+                ? `Esta identidad no tiene evidencia disponible en ${periodLabel}.`
                 : "Esta identidad no tiene evidencia disponible para la fecha seleccionada."}
             />
           ) : null}
-          {detail && crops.length ? (
+          {detail && !attendanceMode && crops.length ? (
             <div className="space-y-5">
               {cropGroups.map((group) => (
                 <CropDay
@@ -311,6 +329,21 @@ export function DetectionModal({
           ) : null}
         </div>
       </section>
+      {attendancePreview ? (
+        <div
+          className="fixed inset-0 z-[60] grid place-items-center bg-zinc-950/70 p-4"
+          onMouseDown={(event) => event.target === event.currentTarget && setAttendancePreview(null)}
+          role="presentation"
+        >
+          <section role="dialog" aria-modal="true" aria-labelledby="attendance-preview-title" className="max-w-full overflow-hidden rounded-xl bg-card shadow-2xl">
+            <header className="flex items-center justify-between gap-4 border-b border-border px-3 py-2">
+              <h3 id="attendance-preview-title" className="text-sm font-medium">Evidencia del {dateLabel(attendancePreview.date)}</h3>
+              <button type="button" className="grid size-8 shrink-0 place-items-center rounded text-muted-foreground hover:bg-muted" onClick={() => setAttendancePreview(null)} aria-label="Cerrar foto" autoFocus><X size={16} /></button>
+            </header>
+            <img className="mx-auto max-h-[72dvh] max-w-full object-contain" src={`/api/crops/${attendancePreview.photo.id}/image`} alt={`Evidencia del ${dateLabel(attendancePreview.date)}`} />
+          </section>
+        </div>
+      ) : null}
       {rejectCandidate ? (
         <div
           className="fixed inset-0 z-[60] grid place-items-center bg-zinc-950/65 p-4 backdrop-blur-sm"
@@ -332,7 +365,7 @@ export function DetectionModal({
               <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-red-50 text-red-700">
                 <ShieldAlert size={19} />
               </span>
-              <div className="min-w-0">
+              <div className="min-w-0 flex-1">
                 <h3 id="reject-crop-title" className="text-sm font-bold text-zinc-900">
                   Rechazar este recorte
                 </h3>
@@ -341,6 +374,10 @@ export function DetectionModal({
                   La imagen se conserva temporalmente para auditoría.
                 </p>
               </div>
+              <ModalCloseButton label="Cerrar rechazo de recorte" disabled={rejectingCropId !== null} onClick={() => {
+                setRejectCandidate(null);
+                setRejectError("");
+              }} />
             </div>
             <div className="flex gap-4 p-5">
               <img
@@ -415,7 +452,7 @@ function CropDay({
     <section aria-labelledby={`crop-day-${date}`}>
       <header className="mb-2.5 flex flex-col gap-1 rounded-xl border border-emerald-100 bg-emerald-50/70 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h3 id={`crop-day-${date}`} className="text-xs font-bold capitalize text-emerald-950">{dateLabel(date)}</h3>
+          <h3 id={`crop-day-${date}`} className="text-xs font-bold text-emerald-950"><time dateTime={date}>{dateLabel(date)}</time></h3>
           <p className="mt-0.5 text-[9px] text-emerald-800/70">
             {compactNumber(crops.length)} de {compactNumber(totalForDay)} evidencias cargadas
           </p>

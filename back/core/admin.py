@@ -26,6 +26,7 @@ from .models import (
     PlayerAttendanceRecord,
     Round,
     Site,
+    SiteMatchScheduleBlock,
     StaffPaymentRequest,
     Student,
     StudentAssessment,
@@ -47,6 +48,7 @@ class CustomUserAdmin(UserAdmin):
 
 
 admin.site.register(Site)
+admin.site.register(SiteMatchScheduleBlock)
 admin.site.register(Court)
 admin.site.register(Guardian)
 admin.site.register(Student)

@@ -153,7 +153,7 @@ function ActivePanel(props: AdminShellContentProps) {
           onPaymentAction={(paymentId, action) => onPostAction(`/payments/${paymentId}/${action}/`, "Pago actualizado.")}
         />
       )}
-      {effectiveActiveTab === "calendar" && <CalendarPanel data={scopedData} scope={businessScope} />}
+      {effectiveActiveTab === "calendar" && <CalendarPanel token={token} user={user} data={scopedData} scope={businessScope} />}
       {effectiveActiveTab === "sports" && <SportsPanel data={scopedData} canEditMatches canEditAssessments onUpdateMatch={onUpdateMatchScore} onSaveAssessment={onSaveStudentAssessment} />}
       {effectiveActiveTab === "tournaments" && (
         <TournamentsPanel

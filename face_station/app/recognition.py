@@ -35,6 +35,7 @@ class DetectedFace:
     score: float
     quality: float
     landmarks: np.ndarray | None = None
+    betis_review: bool = False
 
 
 @dataclass

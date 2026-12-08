@@ -37,6 +37,7 @@ from core.api.face_station import (
     FaceStationCollaboratorQuickCreateView,
     FaceStationEventBatchView,
     FaceStationHeartbeatView,
+    FaceStationMatchScheduleTemplateView,
     FaceStationPersonNameView,
     FaceStationPersonPhotoView,
     FaceStationStudentQuickCreateView,
@@ -46,6 +47,7 @@ from core.api.face_station_reports import (
     FaceStationDailyReportSyncView,
     FaceStationMonthlyReportView,
 )
+from core.api.match_schedule_template import SiteMatchScheduleTemplateView
 from core.api.dashboard import DashboardSummaryView
 from core.api.router import AccountingExportView, FaceAttendanceView, router
 from core.auth_views import LoginView, LogoutView, MeView
@@ -61,6 +63,10 @@ urlpatterns = [
     path("api/auth/logout/", LogoutView.as_view()),
     path("api/auth/me/", MeView.as_view()),
     path("api/dashboard/summary/", DashboardSummaryView.as_view()),
+    path(
+        "api/match-schedule-template/",
+        SiteMatchScheduleTemplateView.as_view(),
+    ),
     path("api/reports/accounting.xlsx", AccountingExportView.as_view()),
     path("api/face-attendance/recognize/", FaceAttendanceView.as_view()),
     path("api/automatic-attendance/status/", AutomaticAttendanceStatusView.as_view()),
@@ -90,6 +96,10 @@ urlpatterns = [
     path("api/unknown-attendance/faces/<path:object_path>", UnknownAttendanceLocalFaceImageView.as_view()),
     path("api/face-station/bootstrap/", FaceStationBootstrapView.as_view()),
     path("api/face-station/heartbeat/", FaceStationHeartbeatView.as_view()),
+    path(
+        "api/face-station/match-schedule-template/",
+        FaceStationMatchScheduleTemplateView.as_view(),
+    ),
     path("api/face-station/events/batch/", FaceStationEventBatchView.as_view()),
     path("api/face-station/unknowns/register/", FaceStationUnknownRegisterView.as_view()),
     path(

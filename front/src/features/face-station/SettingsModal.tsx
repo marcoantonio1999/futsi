@@ -102,7 +102,7 @@ export function SettingsModal({ onClose, onNotify }: { onClose: () => void; onNo
               </div>
             </section>
 
-            <CameraSection title="Raspberry principal" detail="Cámara principal conectada actualmente a FaceGuard." icon={<Video size={15} />}>
+            <CameraSection title="ELP 1" detail="Primera cámara ELP conectada actualmente a Futsi Asistencia." icon={<Video size={15} />}>
               <label className={`${labelClass} sm:col-span-2`}>URL MJPEG, RTSP o índice local<input className={inputClass} defaultValue={config.camera_url} name="camera_url" required /></label>
               <label className={`${labelClass} sm:col-span-2`}>URL de respaldo<input className={inputClass} defaultValue={config.camera_fallback_url || ""} name="camera_fallback_url" placeholder="Tailscale u otra ruta alternativa" /></label>
               <label className={labelClass}>Nombre visible<input className={inputClass} defaultValue={config.camera_label} name="camera_label" required /></label>
@@ -114,9 +114,9 @@ export function SettingsModal({ onClose, onNotify }: { onClose: () => void; onNo
               <p className="text-[9px] leading-4 text-zinc-400 sm:col-span-2">El modo asíncrono recibe el JPEG original de la Raspberry y reduce únicamente la copia que analiza SCRFD. Los recortes conservan la resolución completa y solo el área útil entra a detección.</p>
             </CameraSection>
 
-            <CameraSection title="Raspberry adicional" detail="Tercera cámara HTTP procesada en paralelo, independiente de la Raspberry principal y la Dahua." icon={<Video size={15} />}>
+            <CameraSection title="ELP 2" detail="Segunda cámara ELP procesada en paralelo, independiente de ELP 1 y Dahua." icon={<Video size={15} />}>
               <label className={labelClass}>Estado<select className={inputClass} defaultValue={String(config.tertiary_camera_enabled ?? false)} name="tertiary_camera_enabled"><option value="false">Desactivada</option><option value="true">Activada</option></select></label>
-              <label className={labelClass}>Nombre visible<input className={inputClass} defaultValue={config.tertiary_camera_label || ""} name="tertiary_camera_label" placeholder="Raspberry adicional" /></label>
+              <label className={labelClass}>Nombre visible<input className={inputClass} defaultValue={config.tertiary_camera_label || ""} name="tertiary_camera_label" placeholder="ELP 2" /></label>
               <label className={`${labelClass} sm:col-span-2`}>URL MJPEG por LAN<input className={inputClass} defaultValue={config.tertiary_camera_url || ""} name="tertiary_camera_url" placeholder="http://192.168.1.43:8080/stream" type="url" /></label>
               <label className={`${labelClass} sm:col-span-2`}>URL de respaldo opcional<input className={inputClass} defaultValue={config.tertiary_camera_fallback_url || ""} name="tertiary_camera_fallback_url" placeholder="Otra IP LAN o VPN" type="url" /></label>
               <label className={`${labelClass} sm:col-span-2`}>Identificador<input className={inputClass} defaultValue={config.tertiary_camera_id || ""} name="tertiary_camera_id" placeholder="cancha_2" /></label>
@@ -127,7 +127,7 @@ export function SettingsModal({ onClose, onNotify }: { onClose: () => void; onNo
               <p className="text-[9px] leading-4 text-zinc-400 sm:col-span-2">Usa la URL LAN como ruta principal y deja el respaldo vacío mientras ambas PCs compartan red. Solo agrega otra ruta LAN o VPN si existe una alternativa real. La reducción nunca cambia la calidad del recorte guardado.</p>
             </CameraSection>
 
-            <CameraSection title="Cámara Dahua" detail="Fuente RTSP procesada en paralelo con ambas Raspberry." icon={<Wifi size={15} />} wide>
+            <CameraSection title="Dahua" detail="Fuente RTSP procesada en paralelo con ambas cámaras ELP." icon={<Wifi size={15} />} wide>
               <label className={labelClass}>Estado<select className={inputClass} defaultValue={String(config.secondary_camera_enabled)} name="secondary_camera_enabled"><option value="false">Desactivada</option><option value="true">Activada</option></select></label>
               <label className={labelClass}>Nombre visible<input className={inputClass} defaultValue={config.secondary_camera_label || ""} name="secondary_camera_label" /></label>
               <label className={`${labelClass} sm:col-span-2`}>URL RTSP sin credenciales<input className={inputClass} defaultValue={config.secondary_camera_url || ""} name="secondary_camera_url" placeholder="rtsp://IP:554/cam/realmonitor?..." /></label>

@@ -14,6 +14,7 @@ from core.models import (
     FaceStationUnknownLink,
     Guardian,
     PlayerAttendanceRecord,
+    SiteMatchScheduleBlock,
     Student,
     User,
     UserRole,
@@ -153,6 +154,45 @@ def test_bootstrap_is_scoped_to_station_site(api_client, station_context):
     assert payload["sessions"][0]["id"] == session.id
     assert f"student:{own_student.id}" in payload["sessions"][0]["roster"]
     assert f"player:{adult_player.id}" not in payload["sessions"][0]["roster"]
+    assert payload["match_schedule_template"]["site_id"] == station_context["site"].id
+    assert payload["match_schedule_template"]["customized"] is False
+    assert payload["match_schedule_template"]["items"]
+
+
+def test_station_can_update_only_its_site_schedule(api_client, station_context):
+    response = api_client.put(
+        "/api/face-station/match-schedule-template/",
+        {
+            "items": [
+                {
+                    "weekday": 1,
+                    "starts_at": "18:00",
+                    "duration_minutes": 60,
+                    "category": "academy",
+                    "label": "Academia vespertina",
+                },
+                {
+                    "weekday": 5,
+                    "starts_at": "21:30",
+                    "duration_minutes": 90,
+                    "category": "registered",
+                    "label": "Renta sabatina",
+                },
+            ]
+        },
+        format="json",
+        **station_headers(station_context),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["site_id"] == station_context["site"].id
+    assert response.json()["customized"] is True
+    assert SiteMatchScheduleBlock.objects.filter(
+        site=station_context["site"]
+    ).count() == 2
+    assert SiteMatchScheduleBlock.objects.exclude(
+        site=station_context["site"]
+    ).count() == 0
 
 
 def test_station_can_correct_registered_names_with_site_scope(

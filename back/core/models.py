@@ -69,6 +69,55 @@ class Site(TimestampedModel):
         return self.name
 
 
+class SiteMatchScheduleCategory(models.TextChoices):
+    ACADEMY = "academy", "Academia"
+    REGISTERED = "registered", "Partido registrado"
+
+
+class SiteMatchScheduleBlock(TimestampedModel):
+    site = models.ForeignKey(
+        Site,
+        on_delete=models.CASCADE,
+        related_name="match_schedule_blocks",
+    )
+    weekday = models.PositiveSmallIntegerField()
+    starts_at = models.TimeField()
+    duration_minutes = models.PositiveSmallIntegerField(default=50)
+    category = models.CharField(
+        max_length=20,
+        choices=SiteMatchScheduleCategory.choices,
+        default=SiteMatchScheduleCategory.REGISTERED,
+    )
+    label = models.CharField(max_length=120)
+
+    class Meta:
+        db_table = "site_match_schedule_blocks"
+        ordering = ["site_id", "weekday", "starts_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["site", "weekday", "starts_at"],
+                name="uq_site_match_schedule_start",
+            ),
+            models.CheckConstraint(
+                condition=Q(weekday__gte=0, weekday__lte=6),
+                name="ck_site_match_schedule_weekday",
+            ),
+            models.CheckConstraint(
+                condition=Q(duration_minutes__gte=30, duration_minutes__lte=180),
+                name="ck_site_match_schedule_duration",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["site", "weekday", "starts_at"],
+                name="ix_site_match_schedule_day",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.site.name} - {self.weekday} {self.starts_at:%H:%M}"
+
+
 class Court(TimestampedModel):
     site = models.ForeignKey(Site, on_delete=models.PROTECT, related_name="courts")
     name = models.CharField(max_length=80)

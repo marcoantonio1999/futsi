@@ -1,6 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { CalendarDays, ChevronLeft, ChevronRight, MapPin } from "lucide-react";
-import type { AppData, AttendanceSession, Match } from "../../types";
+import { CalendarDays, ChevronLeft, ChevronRight, MapPin, Pencil } from "lucide-react";
+import { apiRequest } from "../../api";
+import type {
+  AppData,
+  AttendanceSession,
+  Match,
+  MatchScheduleTemplateItem,
+  MatchScheduleTemplateResponse,
+  User,
+} from "../../types";
+import { CalendarScheduleEditor } from "./calendarScheduleEditor";
 
 type CalendarEvent = {
   id: string;
@@ -100,6 +109,18 @@ function eventTone(type: CalendarEvent["type"]) {
 
 const weekHourHeight = 36;
 const mobileHourHeight = 76;
+const calendarStartHour = 8;
+const calendarEndHour = 24;
+
+function scheduleTone(category: MatchScheduleTemplateItem["category"]) {
+  return category === "academy"
+    ? "border-emerald-300 bg-emerald-100/75 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-100"
+    : "border-blue-300 bg-blue-100/75 text-blue-900 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-100";
+}
+
+function templateWeekday(date: Date) {
+  return (date.getDay() + 6) % 7;
+}
 
 function buildEvents(data: AppData): CalendarEvent[] {
   const matchIds = new Set(data.matches.map((match) => match.id));
@@ -139,7 +160,17 @@ function buildEvents(data: AppData): CalendarEvent[] {
   return [...matchEvents, ...sessionEvents].sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`));
 }
 
-export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scope?: "academy" | "adult" }) {
+export function CalendarPanel({
+  token,
+  user,
+  data,
+  scope = "academy",
+}: {
+  token: string;
+  user: User;
+  data: AppData;
+  scope?: "academy" | "adult";
+}) {
   const initialMonth = useMemo(() => {
     const firstEventDate = [...data.attendanceSessions.map((session) => session.date), ...data.matches.map((match) => match.played_on)].sort().find(Boolean);
     const base = firstEventDate || todayKey();
@@ -149,8 +180,67 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
 
   const [visibleMonth, setVisibleMonth] = useState(initialMonth);
   const [selectedDate, setSelectedDate] = useState(todayKey());
-  const [siteFilter, setSiteFilter] = useState("all");
+  const canSelectSite = ["admin", "owner", "dev"].includes(user.role);
+  const availableSites = useMemo(
+    () => canSelectSite
+      ? data.sites
+      : data.sites.filter((site) => !user.primary_site || site.id === user.primary_site),
+    [canSelectSite, data.sites, user.primary_site],
+  );
+  const initialSiteFilter = String(
+    (user.primary_site && data.sites.some((site) => site.id === user.primary_site)
+      ? user.primary_site
+      : availableSites[0]?.id) || "all",
+  );
+  const [siteFilter, setSiteFilter] = useState(initialSiteFilter);
   const [typeFilter, setTypeFilter] = useState<"all" | CalendarEvent["type"]>("all");
+  const [scheduleTemplate, setScheduleTemplate] = useState<MatchScheduleTemplateResponse | null>(null);
+  const [scheduleLoading, setScheduleLoading] = useState(false);
+  const [scheduleError, setScheduleError] = useState("");
+  const [scheduleEditorOpen, setScheduleEditorOpen] = useState(false);
+
+  const selectedSite = useMemo(
+    () => availableSites.find((site) => String(site.id) === siteFilter) ?? null,
+    [availableSites, siteFilter],
+  );
+
+  useEffect(() => {
+    if (siteFilter === "all" && canSelectSite) return;
+    if (availableSites.some((site) => String(site.id) === siteFilter)) return;
+    setSiteFilter(String(availableSites[0]?.id || (canSelectSite ? "all" : "")));
+  }, [availableSites, canSelectSite, siteFilter]);
+
+  useEffect(() => {
+    let active = true;
+    if (!selectedSite) {
+      setScheduleTemplate(null);
+      setScheduleError("");
+      setScheduleLoading(false);
+      return () => {
+        active = false;
+      };
+    }
+    setScheduleLoading(true);
+    setScheduleError("");
+    void apiRequest<MatchScheduleTemplateResponse>(
+      `/match-schedule-template/?site=${selectedSite.id}`,
+      token,
+    )
+      .then((payload) => {
+        if (active) setScheduleTemplate(payload);
+      })
+      .catch((reason) => {
+        if (!active) return;
+        setScheduleTemplate(null);
+        setScheduleError(reason instanceof Error ? reason.message : "No se pudo cargar la plantilla semanal.");
+      })
+      .finally(() => {
+        if (active) setScheduleLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedSite, token]);
 
   const events = useMemo(() => buildEvents(data), [data]);
   const filteredEvents = useMemo(() => {
@@ -171,19 +261,36 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
     return map;
   }, [filteredEvents]);
 
+  const scheduleByWeekday = useMemo(() => {
+    const map = new Map<number, MatchScheduleTemplateItem[]>();
+    for (const item of scheduleTemplate?.items || []) {
+      if (typeFilter === "training" && item.category !== "academy") continue;
+      if ((typeFilter === "match" || typeFilter === "session_match") && item.category !== "registered") continue;
+      const values = map.get(item.weekday) ?? [];
+      values.push(item);
+      map.set(item.weekday, values);
+    }
+    for (const values of map.values()) {
+      values.sort((left, right) => left.starts_at.localeCompare(right.starts_at));
+    }
+    return map;
+  }, [scheduleTemplate, typeFilter]);
+
   const monthDays = buildCalendarDays(visibleMonth);
   const currentMonthKey = monthKey(visibleMonth);
   const titleColorClass = scope === "adult" ? "text-blue-700 dark:text-blue-300" : "text-emerald-700 dark:text-emerald-300";
   const selectedWeekStart = startOfWeek(selectedDate);
   const weekDays = Array.from({ length: 7 }, (_, index) => addDays(selectedWeekStart, index));
   const weekTitle = `Semana ${weekNumber(selectedWeekStart)}, ${monthLabel(selectedWeekStart)}`;
-  const hourRows = Array.from({ length: 18 }, (_, index) => index + 7);
-  const mobileHourRows = Array.from({ length: 18 }, (_, index) => index + 7);
+  const hourRows = Array.from({ length: calendarEndHour - calendarStartHour }, (_, index) => index + calendarStartHour);
+  const mobileHourRows = Array.from({ length: calendarEndHour - calendarStartHour }, (_, index) => index + calendarStartHour);
   const selectedEvents = eventsByDate.get(selectedDate) ?? [];
+  const selectedDateValue = new Date(`${selectedDate}T12:00:00`);
+  const selectedSchedule = scheduleByWeekday.get(templateWeekday(selectedDateValue)) ?? [];
   const selectedDayLabel = dayLongLabel(selectedDate);
   const isSelectedToday = selectedDate === todayKey();
   const currentMinute = new Date().getHours() * 60 + new Date().getMinutes();
-  const currentTop = Math.max(0, ((currentMinute - 7 * 60) / 60) * mobileHourHeight);
+  const currentTop = Math.max(0, ((currentMinute - calendarStartHour * 60) / 60) * mobileHourHeight);
   const mobileTimelineRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -202,6 +309,11 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
             <h2 className={`mt-1 flex items-center gap-2 text-lg font-semibold ${titleColorClass}`}>
               <CalendarDays size={18} /> Calendario
             </h2>
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+              {selectedSite
+                ? `Plantilla semanal de ${selectedSite.name}`
+                : "Vista consolidada de todas las sedes"}
+            </p>
           </div>
           <div className="grid grid-cols-[auto_auto_auto_minmax(0,1fr)] gap-2 sm:flex sm:flex-wrap sm:items-center sm:justify-end">
             <button className="h-9 rounded-md border border-zinc-300 bg-white px-3 text-sm font-semibold text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100" onClick={() => {
@@ -218,9 +330,12 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
               <ChevronRight size={17} />
             </button>
             <h3 className="min-w-0 self-center truncate text-sm font-semibold text-zinc-950 dark:text-zinc-50 sm:min-w-[220px] sm:text-base">{weekTitle}</h3>
-            <select className="col-span-4 h-9 rounded-md border border-zinc-300 bg-white px-3 text-sm text-zinc-950 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-50 sm:col-span-1" value={siteFilter} onChange={(event) => setSiteFilter(event.target.value)}>
-              <option value="all">Todas las sedes</option>
-              {data.sites.map((site) => (
+            <select className="col-span-4 h-9 rounded-md border border-zinc-300 bg-white px-3 text-sm text-zinc-950 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-50 sm:col-span-1" value={siteFilter} onChange={(event) => {
+              setSiteFilter(event.target.value);
+              setScheduleEditorOpen(false);
+            }}>
+              {canSelectSite ? <option value="all">Todas las sedes</option> : null}
+              {availableSites.map((site) => (
                 <option key={site.id} value={site.id}>{site.name}</option>
               ))}
             </select>
@@ -230,8 +345,33 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
               <option value="match">Partidos</option>
               <option value="session_match">Sesiones de partido</option>
             </select>
+            {selectedSite && scheduleTemplate?.can_edit ? (
+              <button
+                type="button"
+                disabled={scheduleLoading}
+                onClick={() => setScheduleEditorOpen(true)}
+                className="col-span-4 inline-flex h-9 items-center justify-center gap-2 rounded-md bg-emerald-700 px-3 text-sm font-semibold text-white hover:bg-emerald-800 disabled:cursor-wait disabled:opacity-60 sm:col-span-1"
+              >
+                <Pencil size={14} /> Editar horarios
+              </button>
+            ) : null}
           </div>
         </div>
+
+        {selectedSite ? (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-800 dark:bg-zinc-900/60">
+            {scheduleLoading ? <span className="text-zinc-500">Cargando horario base...</span> : null}
+            {scheduleError ? <span className="text-red-600 dark:text-red-300">{scheduleError}</span> : null}
+            {!scheduleLoading && !scheduleError && scheduleTemplate ? (
+              <>
+                <span className="font-semibold text-zinc-700 dark:text-zinc-200">{scheduleTemplate.items.length} bloques semanales</span>
+                <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300"><span className="size-2 rounded-sm bg-emerald-500" /> Academia</span>
+                <span className="inline-flex items-center gap-1.5 text-blue-700 dark:text-blue-300"><span className="size-2 rounded-sm bg-blue-500" /> Partido registrado</span>
+                <span className="text-zinc-500">{scheduleTemplate.customized ? "Configuración propia de la sede" : "Plantilla inicial; puedes personalizarla"}</span>
+              </>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="lg:hidden">
           <div className="border-b border-zinc-200 px-2 py-2 dark:border-zinc-800">
@@ -240,6 +380,7 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
                 const key = dateKey(day);
                 const selected = key === selectedDate;
                 const dayEvents = eventsByDate.get(key) ?? [];
+                const daySchedule = scheduleByWeekday.get(templateWeekday(day)) ?? [];
                 return (
                   <button
                     key={key}
@@ -249,7 +390,7 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
                   >
                     <span className="text-[11px] font-semibold uppercase">{day.toLocaleDateString("es-MX", { weekday: "narrow" })}</span>
                     <span className="text-xl font-semibold leading-none">{day.getDate()}</span>
-                    {dayEvents.length ? <span className={`absolute bottom-1 size-1.5 rounded-full ${selected ? "bg-white" : "bg-emerald-600"}`} /> : null}
+                    {dayEvents.length || daySchedule.length ? <span className={`absolute bottom-1 size-1.5 rounded-full ${selected ? "bg-white" : "bg-emerald-600"}`} /> : null}
                   </button>
                 );
               })}
@@ -257,7 +398,7 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
           </div>
           <div className="border-b border-zinc-200 px-4 py-3 text-center dark:border-zinc-800">
             <h3 className="text-base font-semibold text-zinc-950 dark:text-zinc-50">{selectedDayLabel}</h3>
-            <p className="mt-1 text-xs text-zinc-500">{selectedEvents.length} evento(s)</p>
+            <p className="mt-1 text-xs text-zinc-500">{selectedSchedule.length} horario(s) base · {selectedEvents.length} evento(s) registrado(s)</p>
           </div>
           <div ref={mobileTimelineRef} className="max-h-[calc(100svh-260px)] min-h-[520px] overflow-y-auto">
             <div className="relative grid grid-cols-[54px_minmax(0,1fr)]">
@@ -270,26 +411,38 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
               </div>
               <div className="relative bg-white dark:bg-zinc-950">
                 {mobileHourRows.map((hour) => <div key={hour} className="border-b border-zinc-100 dark:border-zinc-800" style={{ height: mobileHourHeight }} />)}
-                {isSelectedToday && currentMinute >= 7 * 60 && currentMinute <= 24 * 60 ? (
+                {isSelectedToday && currentMinute >= calendarStartHour * 60 && currentMinute <= calendarEndHour * 60 ? (
                   <div className="pointer-events-none absolute left-0 right-0 z-20" style={{ top: currentTop }}>
                     <span className="absolute -left-[50px] -top-3 rounded-full bg-red-600 px-1.5 py-0.5 text-[11px] font-semibold text-white">{String(Math.floor(currentMinute / 60)).padStart(2, "0")}:{String(currentMinute % 60).padStart(2, "0")}</span>
                     <div className="h-0.5 bg-red-600" />
                   </div>
                 ) : null}
+                {selectedSchedule.map((item) => {
+                  const start = Math.max(calendarStartHour * 60, eventStartMinute(item.starts_at));
+                  const end = start + item.duration_minutes;
+                  const top = ((start - calendarStartHour * 60) / 60) * mobileHourHeight;
+                  const height = Math.max(40, ((end - start) / 60) * mobileHourHeight);
+                  return (
+                    <article key={`schedule-${item.id ?? `${item.weekday}-${item.starts_at}`}`} className={`absolute left-2 right-2 z-0 overflow-hidden rounded-md border border-dashed px-3 py-2 text-xs ${scheduleTone(item.category)}`} style={{ top, height }}>
+                      <p className="font-semibold">{item.starts_at} · {item.label}</p>
+                      <p className="mt-0.5 opacity-75">Horario base de la sede</p>
+                    </article>
+                  );
+                })}
                 {selectedEvents.map((event, index) => {
-                  const start = Math.max(7 * 60, eventStartMinute((event.raw as AttendanceSession | Match).starts_at));
+                  const start = Math.max(calendarStartHour * 60, eventStartMinute((event.raw as AttendanceSession | Match).starts_at));
                   const end = Math.max(start + 20, eventEndMinute(event));
-                  const top = ((start - 7 * 60) / 60) * mobileHourHeight;
+                  const top = ((start - calendarStartHour * 60) / 60) * mobileHourHeight;
                   const height = Math.max(44, ((end - start) / 60) * mobileHourHeight);
                   return (
-                    <article key={event.id} className={`absolute left-3 right-3 overflow-hidden rounded-md border px-3 py-2 text-xs shadow-sm ${eventTone(event.type)}`} style={{ top: top + index * 5, height }}>
+                    <article key={event.id} className={`absolute left-3 right-3 z-10 overflow-hidden rounded-md border px-3 py-2 text-xs shadow-sm ${eventTone(event.type)}`} style={{ top: top + index * 5, height }}>
                       <p className="font-semibold">{event.time}</p>
                       <p className="mt-0.5 line-clamp-2 font-semibold">{event.title}</p>
                       <p className="mt-1 line-clamp-1 opacity-80"><MapPin size={11} className="mr-1 inline" />{event.siteName}</p>
                     </article>
                   );
                 })}
-                {!selectedEvents.length ? <p className="px-4 py-8 text-sm text-zinc-500">No hay eventos para este dia con los filtros actuales.</p> : null}
+                {!selectedEvents.length && !selectedSchedule.length ? <p className="px-4 py-8 text-sm text-zinc-500">No hay horarios ni eventos para este día.</p> : null}
               </div>
             </div>
           </div>
@@ -313,6 +466,7 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
             {monthDays.map((day) => {
               const key = dateKey(day);
               const dayEvents = eventsByDate.get(key) ?? [];
+              const daySchedule = scheduleByWeekday.get(templateWeekday(day)) ?? [];
               const inMonth = monthKey(day) === currentMonthKey;
               const selected = key === selectedDate;
               const inSelectedWeek = weekDays.some((weekDay) => dateKey(weekDay) === key);
@@ -324,7 +478,7 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
                   type="button"
                 >
                   {day.getDate()}
-                  {dayEvents.length ? <span className="absolute bottom-1 size-1 rounded-full bg-emerald-600" /> : null}
+                  {dayEvents.length || daySchedule.length ? <span className="absolute bottom-1 size-1 rounded-full bg-emerald-600" /> : null}
                 </button>
               );
             })}
@@ -356,14 +510,26 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
               {weekDays.map((day) => {
                 const key = dateKey(day);
                 const dayEvents = eventsByDate.get(key) ?? [];
+                const daySchedule = scheduleByWeekday.get(templateWeekday(day)) ?? [];
                 return (
                   <div key={key} className="relative border-r border-zinc-100 dark:border-zinc-800">
                     {hourRows.map((hour) => <div key={hour} className="h-9 border-b border-zinc-100 dark:border-zinc-800" />)}
+                    {daySchedule.map((item) => {
+                      const start = eventStartMinute(item.starts_at);
+                      const top = Math.max(0, ((start - calendarStartHour * 60) / 60) * weekHourHeight);
+                      const height = Math.max(30, (item.duration_minutes / 60) * weekHourHeight);
+                      return (
+                        <article key={`schedule-${item.id ?? `${item.weekday}-${item.starts_at}`}`} className={`absolute left-1 right-1 z-0 overflow-hidden rounded-md border border-dashed px-1.5 py-1 text-[10px] ${scheduleTone(item.category)}`} style={{ top, height }} title={`${item.starts_at} · ${item.label}`}>
+                          <p className="font-semibold">{item.starts_at}</p>
+                          <p className="line-clamp-2 font-semibold">{item.label}</p>
+                        </article>
+                      );
+                    })}
                     {dayEvents.map((event, index) => {
-                      const top = Math.max(0, ((eventStartMinute((event.raw as AttendanceSession | Match).starts_at) - 7 * 60) / 60) * weekHourHeight);
+                      const top = Math.max(0, ((eventStartMinute((event.raw as AttendanceSession | Match).starts_at) - calendarStartHour * 60) / 60) * weekHourHeight);
                       const height = Math.max(34, (event.durationMinutes / 60) * weekHourHeight);
                       return (
-                        <article key={event.id} className={`absolute left-1 right-1 overflow-hidden rounded-md border px-2 py-1 text-xs shadow-sm ${eventTone(event.type)}`} style={{ top: top + index * 4, height }}>
+                        <article key={event.id} className={`absolute left-1 right-1 z-10 overflow-hidden rounded-md border px-2 py-1 text-xs shadow-sm ${eventTone(event.type)}`} style={{ top: top + index * 4, height }}>
                           <p className="font-semibold">{event.time}</p>
                           <p className="line-clamp-2 font-semibold">{event.title}</p>
                           <p className="mt-1 line-clamp-1 opacity-80"><MapPin size={11} className="mr-1 inline" />{event.siteName}</p>
@@ -377,6 +543,18 @@ export function CalendarPanel({ data, scope = "academy" }: { data: AppData; scop
           </div>
         </div>
       </section>
+      {scheduleEditorOpen && selectedSite && scheduleTemplate ? (
+        <CalendarScheduleEditor
+          token={token}
+          site={selectedSite}
+          template={scheduleTemplate}
+          onClose={() => setScheduleEditorOpen(false)}
+          onSaved={(payload) => {
+            setScheduleTemplate(payload);
+            setScheduleEditorOpen(false);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

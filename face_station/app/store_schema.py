@@ -1,3 +1,51 @@
+NIGHTLY_BOOTSTRAP_PREFIX = "nightly_bootstrap:"
+ROSTER_SYNC_PAUSED_KEY = "futsi_roster_sync_paused"
+
+# Guard the durable claim so a station that is already running honors the pause.
+ROSTER_SYNC_PAUSE_TRIGGER_SQL = f"""
+create trigger if not exists trg_pause_futsi_roster_download
+before insert on runtime_state
+when new.state_key glob '{NIGHTLY_BOOTSTRAP_PREFIX}*'
+    and exists (
+        select 1 from runtime_state
+        where state_key='{ROSTER_SYNC_PAUSED_KEY}' and state_value='1'
+    )
+begin
+    select raise(ignore);
+end
+"""
+
+LOCAL_ROSTER_EXCLUSION_SCHEMA = (
+    """
+    create table if not exists local_roster_exclusions (
+        person_key text primary key,
+        expected_name text not null collate nocase,
+        reason text not null,
+        created_at text not null
+    )
+    """,
+    # Enforce this at the DB boundary so a running station and future
+    # full roster replacements also honor operator exclusions.
+    *(
+        f"""
+        create trigger if not exists trg_local_roster_exclusion_{prefix}{operation}
+        after {event} on people
+        when new.active=1 and new.person_type='{person_type}' and exists (
+            select 1 from local_roster_exclusions e
+            where e.person_key=new.person_key and e.expected_name=trim(new.name)
+        )
+        begin
+            update people set active=0 where person_key=new.person_key;
+        end
+        """
+        for person_type, prefix in (("student", ""), ("collaborator", "collaborator_"))
+        for operation, event in (
+            ("insert", "insert"),
+            ("update", "update of active,name,person_key,person_type"),
+        )
+    ),
+)
+
 SCHEMA_SQL = """
 pragma journal_mode = wal;
 pragma synchronous = normal;
@@ -61,6 +109,31 @@ create table if not exists unknown_subjects (
     merged_into text,
     updated_at text not null
 );
+
+create table if not exists unknown_age_reviews (
+    subject_id text primary key references unknown_subjects(subject_id) on delete cascade,
+    age_group text not null check (age_group in ('minor','adult','review')),
+    source text not null check (source in ('manual','mivolo')),
+    evidence_version text not null default '',
+    updated_at text not null
+);
+
+create view if not exists unknown_age_current as
+with recursive ancestry(origin,subject_id,age_group) as (
+    select subject_id,subject_id,age_group from unknown_age_reviews where source='manual'
+    union
+    select a.origin,u.merged_into,a.age_group from ancestry a
+    join unknown_subjects u on u.subject_id=a.subject_id
+    where coalesce(u.merged_into,'')<>''
+), inherited as (
+    select subject_id, case when min(age_group)=max(age_group) then min(age_group) else 'review' end as age_group
+    from ancestry where origin<>subject_id group by subject_id
+)
+select a.subject_id,a.age_group,a.source,a.evidence_version from unknown_age_reviews a
+where a.source='manual' or not exists (select 1 from inherited i where i.subject_id=a.subject_id)
+union all
+select i.subject_id,i.age_group,'manual','' from inherited i
+where not exists (select 1 from unknown_age_reviews a where a.subject_id=i.subject_id and a.source='manual');
 
 create table if not exists local_counters (
     counter_key text primary key,
@@ -229,6 +302,7 @@ create table if not exists crop_processing_queue (
     det_score real not null default 0,
     bbox_json text not null default '[]',
     landmarks_json text not null default '[]',
+    betis_review integer not null default 0,
     status text not null default 'pending',
     result_kind text not null default '',
     result_key text not null default '',
@@ -255,6 +329,7 @@ create table if not exists match_schedule (
     ends_at text not null,
     expected_duration_minutes integer not null default 50,
     tolerance_minutes integer not null default 5,
+    category text not null default 'registered',
     tournament text not null default '',
     home_team text not null default '',
     away_team text not null default '',
@@ -263,6 +338,18 @@ create table if not exists match_schedule (
     created_at text not null,
     updated_at text not null,
     unique(match_date,starts_at,home_team,away_team)
+);
+
+create table if not exists match_schedule_template (
+    id integer primary key autoincrement,
+    weekday integer not null,
+    starts_at text not null,
+    duration_minutes integer not null default 50,
+    category text not null default 'registered',
+    label text not null default '',
+    created_at text not null,
+    updated_at text not null,
+    unique(weekday,starts_at)
 );
 
 create table if not exists match_analysis_days (
@@ -299,6 +386,7 @@ create table if not exists match_analysis_windows (
     window_type text not null default 'unscheduled',
     window_status text not null default 'outside_schedule',
     schedule_id integer,
+    category text not null default 'registered',
     tournament text not null default '',
     home_team text not null default '',
     away_team text not null default '',
@@ -357,6 +445,7 @@ create index if not exists ix_face_crops_subject_page on face_crops(subject_kind
 create index if not exists ix_unknown_references_subject on unknown_references(subject_id, quality desc);
 create index if not exists ix_known_references_person on known_references(person_key,pinned desc,quality desc,id);
 create index if not exists ix_unassigned_status_date on unassigned_crops(status, captured_at, id);
+create index if not exists ix_unassigned_status_reason on unassigned_crops(status, reason);
 create index if not exists ix_reprocess_runs_date on reprocess_runs(target_date, created_at desc);
 create index if not exists ix_evidence_retention_runs_date on evidence_retention_runs(cutoff_date,created_at desc);
 create index if not exists ix_evidence_retention_items_state on evidence_retention_items(run_id,state,face_crop_id);
@@ -364,7 +453,9 @@ create index if not exists ix_daily_detection_stats_date on daily_detection_stat
 create index if not exists ix_monthly_payments_month on monthly_payments(payment_month,person_key);
 create index if not exists ix_crop_processing_status on crop_processing_queue(status, captured_at);
 create index if not exists ix_crop_processing_date on crop_processing_queue(substr(captured_at,1,10), id desc);
+create index if not exists ix_crop_processing_result on crop_processing_queue(result_kind, result_key, id);
 create index if not exists ix_match_schedule_date on match_schedule(match_date,starts_at);
+create index if not exists ix_match_schedule_template_day on match_schedule_template(weekday,starts_at);
 create index if not exists ix_match_analysis_days_status on match_analysis_days(status,analysis_date desc);
 create index if not exists ix_match_analysis_windows_date on match_analysis_windows(analysis_date,window_index);
 create index if not exists ix_match_evidence_status_date on match_evidence_videos(evidence_status,analysis_date,started_at);

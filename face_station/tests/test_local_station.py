@@ -18,7 +18,7 @@ from face_station.app.camera import CameraWorker
 from face_station.app.config import ConfigManager
 from face_station.app.face_quality import FACE_OVAL, FaceQualityEvaluator, FaceQualityResult, FaceQualityThresholds
 from face_station.app.futsi_client import FutsiClient
-from face_station.app.match_pricing import annotate_match_revenue, match_fee_band
+from face_station.app.match_pricing import annotate_match_revenue
 from face_station.app.preview import save_crop
 from face_station.app.processor import (
     RAW_FRAME_WORKER_COUNT,
@@ -29,6 +29,7 @@ from face_station.app.processor import (
 from face_station.app.recognition import DetectedFace, FaceDetector, FaceEngine
 from face_station.app.reprocess_unknowns import CropAnalysis, UnknownCluster, promote_clusters
 from face_station.app.store import LocalStore
+from face_station.app.time_utils import BUSINESS_TIME_ZONE
 
 
 def normalized(seed: int) -> np.ndarray:
@@ -102,64 +103,32 @@ def test_legacy_match_fee_migrates_to_both_time_bands(tmp_path):
     assert migrated.match_evening_fee_amount == pytest.approx(725.0)
 
 
-@pytest.mark.parametrize(
-    ("starts_at", "expected"),
-    [
-        ("2026-08-02T09:44:00-06:00", ""),
-        ("2026-08-02T09:45:00-06:00", "day"),
-        ("2026-08-02T10:00:00-06:00", "day"),
-        ("2026-08-02T14:00:59-06:00", "day"),
-        ("2026-08-02T14:01:00-06:00", ""),
-        ("2026-08-02T15:44:00-06:00", ""),
-        ("2026-08-02T15:45:00-06:00", "evening"),
-        ("2026-08-02T15:50:00-06:00", "evening"),
-        ("2026-08-02T23:00:59-06:00", "evening"),
-        ("2026-08-02T23:01:00-06:00", ""),
-        ("2026-08-02T21:50:00+00:00", "evening"),
-        ("not-a-date", ""),
-    ],
-)
-def test_match_fee_band_uses_business_time_and_billing_grace(starts_at, expected):
-    assert match_fee_band(starts_at) == expected
-
-
-def test_match_revenue_uses_nominal_schedule_start_and_split_fees():
-    payload = {
-        "items": [{
-            "windows": [
-                {
-                    "window_type": "scheduled",
-                    "starts_at": "2026-08-02T15:35:00-06:00",
-                    "scheduled_starts_at": "2026-08-02T15:50:00-06:00",
-                    "evidence_starts_at": "2026-08-02T15:35:00-06:00",
-                },
-                {
-                    "window_type": "unscheduled",
-                    "starts_at": "2026-08-02T10:30:00-06:00",
-                },
-                {
-                    "window_type": "unscheduled",
-                    "starts_at": "2026-08-02T15:00:00-06:00",
-                },
-            ],
-        }],
+def test_match_value_uses_flat_rate_for_adult_matches_with_evidence():
+    scheduled = {
+        "window_type": "scheduled",
+        "window_status": "scheduled_with_evidence",
+        "max_unique_people": 14,
     }
-
-    annotated = annotate_match_revenue(
-        payload,
-        day_fee_amount=600,
-        evening_fee_amount=900,
-    )
-    windows = annotated["items"][0]["windows"]
-
-    assert windows[0]["fee_band"] == "evening"
-    assert windows[0]["fee_amount"] == pytest.approx(900.0)
-    assert windows[0]["billing_anchor_at"] == "2026-08-02T15:50:00-06:00"
-    assert windows[1]["fee_band"] == "day"
-    assert windows[1]["fee_amount"] == pytest.approx(600.0)
-    assert windows[2]["fee_band"] == ""
-    assert windows[2]["fee_amount"] == pytest.approx(0.0)
-    assert annotated["revenue_policy"]["early_grace_minutes"] == 15
+    windows = [
+        {**scheduled, "starts_at": "2026-11-25T20:00:00-06:00"},
+        {**scheduled, "starts_at": "2026-11-25T22:30:00-06:00"},
+        {**scheduled, "category": "academy"},
+        {**scheduled, "tournament": "Academia Betis"},
+        {**scheduled, "max_unique_people": 9},
+        {**scheduled, "window_status": "scheduled_no_evidence"},
+        {
+            "window_type": "unscheduled",
+            "window_status": "outside_schedule",
+            "starts_at": "2026-11-25T19:15:00-06:00",
+            "ends_at": "2026-11-25T19:48:00-06:00",
+        },
+    ]
+    payload = {"analysis": {"minimum_unique_people": 10}, "items": [{"windows": windows}]}
+    result = annotate_match_revenue(payload, match_fee_amount=123.45)
+    assert result["revenue_policy"]["match_fee_amount"] == 123.45
+    assert set(result["revenue_policy"]) == {"match_fee_amount", "time_zone"}
+    assert [window["fee_amount"] for window in windows] == [123.45, 123.45, 0, 0, 0, 0, 0]
+    assert windows[-1]["within_academy_training"] is True
 
 
 def test_night_batch_time_is_normalized_and_validated(tmp_path):
@@ -169,6 +138,48 @@ def test_night_batch_time_is_normalized_and_validated(tmp_path):
     assert manager.config.night_batch_start_time == "00:30"
     with pytest.raises(ValueError, match="hora valida"):
         manager.update({"night_batch_start_time": "24:30"})
+
+
+@pytest.mark.parametrize(("hour", "minute", "expected"), [
+    (0, 29, "stopped"), (0, 30, "night"), (15, 59, "night"),
+    (16, 0, "capture"), (23, 59, "capture"),
+])
+def test_daily_operation_schedule_uses_mexico_city_time(tmp_path, hour, minute, expected):
+    manager = ConfigManager(tmp_path)
+    local = datetime(2026, 11, 26, hour, minute, tzinfo=BUSINESS_TIME_ZONE)
+    observed = local.astimezone(timezone.utc)
+    assert manager.config.operation_mode(observed) == "capture"
+    config = manager.update({"capture_schedule_enabled": True, "capture_priority_start_hour": "16", "capture_priority_end_hour": 24})
+    assert config.operation_mode(observed) == expected
+    strict = manager.update({"overnight_processing_enabled": False})
+    assert strict.operation_mode(observed) == ("stopped" if expected == "night" else expected)
+
+
+@pytest.mark.parametrize(("hour", "cameras_open"), [(1, False), (16, True)])
+def test_scheduled_start_only_opens_cameras_during_capture_hours(tmp_path, monkeypatch, hour, cameras_open):
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            local = datetime(2026, 11, 26, hour, tzinfo=BUSINESS_TIME_ZONE)
+            return local.astimezone(tz) if tz is not None else local.replace(tzinfo=None)
+
+    manager = ConfigManager(tmp_path)
+    manager.update({"capture_schedule_enabled": True, "capture_priority_start_hour": 16, "capture_priority_end_hour": 24})
+    runtime = StationRuntime(manager)
+    monkeypatch.setattr(processor_module, "datetime", FixedTime)
+    opened = []
+    monkeypatch.setattr(CameraWorker, "start", lambda camera: opened.append(camera.name))
+    monkeypatch.setattr(runtime, "_processing_loop", runtime._stop.wait)
+    monkeypatch.setattr(runtime, "_batch_loop", runtime._stop.wait)
+    monkeypatch.setattr(runtime, "_persistence_loop", runtime._stop.wait)
+    monkeypatch.setattr(runtime, "_raw_frame_loop", runtime._stop.wait)
+    monkeypatch.setattr(processor_module.StationSynchronizer, "run", lambda sync: sync.runtime._stop.wait())
+    try:
+        runtime.start()
+        assert opened == (["primary"] if cameras_open else [])
+        assert bool(runtime._automatic_batch_due_date()) is (not cameras_open)
+    finally:
+        runtime.stop()
 
 
 def test_async_mjpeg_config_is_reversible_and_validated(tmp_path):
@@ -378,6 +389,78 @@ def test_store_consolidates_presence_and_marks_synced_queue(tmp_path):
     assert second["detection_count"] == 2
     assert dashboard["known"][0]["synced"] == 1
     assert dashboard["known"][0]["session_label"] == "Sub-10"
+
+
+def test_daily_dashboard_preloads_all_thumbnail_paths_without_per_image_queries(
+    tmp_path,
+    monkeypatch,
+):
+    store = LocalStore(tmp_path)
+    observed_at = datetime(2026, 8, 18, 18, 0, tzinfo=timezone.utc).astimezone()
+    day = observed_at.date().isoformat()
+    reference = store.references_dir / "student-7.jpg"
+    reference.write_bytes(b"known-reference")
+    presence_crop = store.faces_dir / day / "known" / "student-7.jpg"
+    presence_crop.parent.mkdir(parents=True, exist_ok=True)
+    presence_crop.write_bytes(b"known-presence")
+    unknown_crop = store.faces_dir / day / "unknown" / "unknown-qa.jpg"
+    unknown_crop.parent.mkdir(parents=True, exist_ok=True)
+    unknown_crop.write_bytes(b"unknown-presence")
+
+    store.replace_bootstrap(
+        [{
+            "key": "student:7",
+            "type": "student",
+            "id": 7,
+            "name": "Alumno QA",
+            "reference_version": "1",
+        }],
+        [],
+    )
+    store.save_person_embedding("student:7", reference, normalized(1))
+    store.upsert_presence(
+        "student:7",
+        "known",
+        observed_at,
+        0.91,
+        str(presence_crop),
+    )
+    subject = store.create_unknown(
+        normalized(2),
+        observed_at,
+        str(unknown_crop),
+        0.9,
+        subject_id="unknown-dashboard-qa",
+        temporary_name="Desconocido Dashboard QA",
+        quality_pass=True,
+    )
+    store.upsert_presence(
+        subject["subject_id"],
+        "unknown",
+        observed_at,
+        0.9,
+        str(unknown_crop),
+    )
+
+    dashboard = store.dashboard(day)
+
+    assert len(dashboard["known"]) == 1
+    assert len(dashboard["unknown"]) == 1
+
+    def unexpected_database_query(*_args, **_kwargs):
+        raise AssertionError("La imagen diaria no debe volver a consultar SQLite")
+
+    monkeypatch.setattr(store, "connection", unexpected_database_query)
+    monkeypatch.setattr(store, "read_connection", unexpected_database_query)
+    assert store.dashboard_image_path(day, "person", "student:7") == reference.resolve()
+    assert (
+        store.dashboard_image_path(day, "presence", "student:7")
+        == presence_crop.resolve()
+    )
+    assert (
+        store.dashboard_image_path(day, "unknown", subject["subject_id"])
+        == unknown_crop.resolve()
+    )
 
 
 def test_identity_catalog_groups_shared_references_and_keeps_missing_records(tmp_path):
@@ -1601,6 +1684,39 @@ def test_candidate_crops_appear_in_recent_without_creating_attendance(tmp_path):
     assert detail["summary"]["crops"] == 1
 
 
+def test_crop_processing_queue_filters_inclusive_minutes_before_paginating(tmp_path):
+    store = LocalStore(tmp_path)
+    for name, hour, camera in (
+        ("before", "17:09:59", "primary"),
+        ("first", "17:10:00", "primary"),
+        ("other_camera", "17:10:30", "secondary"),
+        ("last", "17:10:59.999999", "primary"),
+        ("after", "17:11:00", "primary"),
+    ):
+        store.enqueue_crop_for_processing(
+            captured_at=datetime.fromisoformat(f"2026-11-26T{hour}-06:00"),
+            camera_key=camera,
+            camera_label=name,
+            crop_path=str(store.spool_dir / f"{name}.jpg"),
+            file_bytes=10,
+            crop_width=64,
+            crop_height=64,
+            det_score=0.97,
+            bbox=(0, 0, 64, 64),
+            landmarks=None,
+        )
+
+    filters = {"selected_date": "2026-11-26", "time_from": "17:10", "time_to": "17:10"}
+    first = store.crop_queue(**filters, camera_key="primary", limit=1)
+    second = store.crop_queue(**filters, camera_key="primary", limit=1, offset=1)
+    assert first["total"] == second["total"] == 2
+    assert first["camera_key"] == "primary"
+    assert first["items"][0]["camera_label"] == "last"
+    assert second["items"][0]["camera_label"] == "first"
+    assert store.crop_queue(**filters)["total"] == 3
+    assert store.crop_queue(selected_date="2026-11-26", camera_key="secondary")["total"] == 1
+
+
 def test_crop_processing_queue_is_persistent_paginated_and_recoverable(tmp_path):
     store = LocalStore(tmp_path)
     now = datetime.now(timezone.utc).astimezone()
@@ -1826,7 +1942,7 @@ def test_status_reports_tertiary_camera_independently(tmp_path):
     status = runtime.status()
 
     assert list(status["cameras"]) == ["primary", "secondary", "tertiary"]
-    assert status["cameras"]["tertiary"]["label"] == "Raspberry 2"
+    assert status["cameras"]["tertiary"]["label"] == "ELP 2"
     assert status["cameras"]["tertiary"]["connected"] is False
     assert status["cameras"]["tertiary"]["capture_pipeline"]["pipeline_mode"] == (
         "async_mjpeg"
@@ -4195,7 +4311,8 @@ def test_match_analysis_detects_ten_unique_people_in_fifty_minutes(tmp_path):
         "reference_version": "",
     }
     store.replace_bootstrap([*people, collaborator], [])
-    match_start = datetime(2026, 7, 20, 18, tzinfo=timezone.utc).astimezone()
+    # 17:00 hora de negocio: fuera del curso de verano y del torneo nocturno.
+    match_start = datetime(2026, 7, 20, 23, tzinfo=timezone.utc).astimezone()
     clear_start = match_start + timedelta(days=1)
 
     with store.connection(immediate=True) as db:
@@ -4295,10 +4412,12 @@ def test_match_analysis_detects_ten_unique_people_in_fifty_minutes(tmp_path):
         "clear_days": 1,
         "processing_days": 0,
         "total_windows": 1,
-        "scheduled_matches": 8,
+        "scheduled_matches": 16,
         "scheduled_confirmed": 0,
-        "scheduled_unconfirmed": 8,
+        "scheduled_unconfirmed": 16,
         "unscheduled_matches": 1,
+        "expected_by_hours_matches": 1,
+        "outside_matches": 0,
         "first_date": "2026-07-20",
         "last_date": "2026-07-21",
     }
@@ -4316,7 +4435,7 @@ def test_match_analysis_detects_ten_unique_people_in_fifty_minutes(tmp_path):
         window for window in detected_day["windows"]
         if window["window_type"] == "unscheduled"
     )
-    assert len(detected_day["windows"]) == 5
+    assert len(detected_day["windows"]) == 9
     assert outside_window["duration_minutes"] == 50
     assert (
         datetime.fromisoformat(outside_window["ends_at"])
@@ -4370,6 +4489,27 @@ def test_match_analysis_detects_ten_unique_people_in_fifty_minutes(tmp_path):
     }
     assert clear_day["match_detected"] == 0
     assert clear_day["max_unique_people"] == 9
+
+
+def test_match_reports_do_not_wait_for_operational_store_lock(tmp_path):
+    store = LocalStore(tmp_path)
+    executor = ThreadPoolExecutor(max_workers=1)
+    store._lock.acquire()
+    try:
+        history_future = executor.submit(store.match_history)
+        history = history_future.result(timeout=2)
+        calendar_future = executor.submit(
+            store.match_schedule,
+            start_date="2026-07-20",
+            end_date="2026-07-20",
+        )
+        calendar = calendar_future.result(timeout=2)
+    finally:
+        store._lock.release()
+        executor.shutdown(wait=True)
+
+    assert history["total"] == 0
+    assert isinstance(calendar, list)
 
 
 def test_match_analysis_keeps_a_fast_arrival_as_a_full_fifty_minute_window():
@@ -4455,6 +4595,7 @@ def test_match_schedule_separates_authorized_evidence_from_outside_schedule(
     tmp_path,
 ):
     store = LocalStore(tmp_path)
+    store.set_match_expected_hours("07:00", "18:00")
     people = [
         {
             "key": f"student:schedule-{index}",
@@ -4560,6 +4701,7 @@ def test_match_schedule_separates_authorized_evidence_from_outside_schedule(
         window
         for window in day["windows"]
         if window["window_type"] == "scheduled"
+        and window["home_team"] == "Beatriz FC"
     )
     outside = next(
         window
@@ -4567,7 +4709,7 @@ def test_match_schedule_separates_authorized_evidence_from_outside_schedule(
         if window["window_type"] == "unscheduled"
     )
 
-    assert day["scheduled_count"] == 4
+    assert day["scheduled_count"] == 8
     assert day["scheduled_confirmed_count"] == 1
     assert day["unscheduled_count"] == 1
     assert scheduled["window_status"] == "scheduled_with_evidence"
@@ -4584,7 +4726,7 @@ def test_match_schedule_separates_authorized_evidence_from_outside_schedule(
     assert outside["evidence_ends_at"] == (
         outside_start + timedelta(minutes=36)
     ).isoformat()
-    assert history["summary"]["scheduled_matches"] == 4
+    assert history["summary"]["scheduled_matches"] == 8
     assert history["summary"]["scheduled_confirmed"] == 1
     assert history["summary"]["unscheduled_matches"] == 1
 
@@ -4604,8 +4746,12 @@ def test_match_schedule_separates_authorized_evidence_from_outside_schedule(
         start_date="2026-07-21",
         end_date="2026-07-21",
     )
-    assert calendar[0]["analysis_status"] == "scheduled_with_evidence"
-    assert calendar[0]["participant_count"] == 10
+    calendar_match = next(
+        item for item in calendar
+        if item["starts_at"][11:16] == "20:00"
+    )
+    assert calendar_match["analysis_status"] == "scheduled_with_evidence"
+    assert calendar_match["participant_count"] == 10
 
 
 def test_match_schedule_repeats_weekly_and_preserves_explicit_teams(tmp_path):
@@ -4638,21 +4784,116 @@ def test_match_schedule_repeats_weekly_and_preserves_explicit_teams(tmp_path):
     )
 
     assert [item["starts_at"][11:16] for item in monday] == [
+        "10:00",
+        "11:00",
+        "12:00",
+        "13:00",
         "20:00",
         "20:50",
         "21:40",
         "22:30",
     ]
-    assert monday[0]["home_team"] == "Equipo Local"
-    assert monday[0]["away_team"] == "Equipo Visitante"
-    assert monday[0]["tolerance_minutes"] == 15
-    assert len(next_year_monday) == 4
+    explicit_monday = next(
+        item for item in monday if item["starts_at"][11:16] == "20:00"
+    )
+    assert explicit_monday["home_team"] == "Equipo Local"
+    assert explicit_monday["away_team"] == "Equipo Visitante"
+    assert explicit_monday["tolerance_minutes"] == 15
+    assert len(next_year_monday) == 8
     assert len(saturday) == 17
     assert len(sunday) == 16
     assert all(
         item["source"] == "weekly-template"
         for item in next_year_monday
     )
+
+    course_slots = monday[:4]
+    assert all(
+        item["tournament"] == "Curso de verano"
+        for item in course_slots
+    )
+    september_monday = store.match_schedule(
+        start_date="2026-09-07",
+        end_date="2026-09-07",
+    )
+    assert [item["starts_at"][11:16] for item in september_monday] == [
+        "20:00",
+        "20:50",
+        "21:40",
+        "22:30",
+    ]
+
+
+def test_match_schedule_weekly_template_can_be_replaced(tmp_path):
+    store = LocalStore(tmp_path)
+    defaults = store.match_schedule_template()
+
+    assert defaults["customized"] is False
+    assert defaults["day_start"] == "08:00"
+    assert defaults["day_end"] == "24:00"
+    assert defaults["items"]
+
+    saved = store.replace_match_schedule_template([
+        {
+            "weekday": 0,
+            "starts_at": "08:00",
+            "duration_minutes": 90,
+            "category": "academy",
+            "label": "Academia matutina",
+        },
+        {
+            "weekday": 0,
+            "starts_at": "18:40",
+            "duration_minutes": 50,
+            "category": "registered",
+            "label": "Torneo local",
+        },
+        {
+            "weekday": 6,
+            "starts_at": "22:30",
+            "duration_minutes": 90,
+            "category": "registered",
+            "label": "Renta nocturna",
+        },
+    ])
+
+    assert saved["customized"] is True
+    assert [item["ends_at"] for item in saved["items"]] == [
+        "09:30",
+        "19:30",
+        "24:00",
+    ]
+    monday = store.match_schedule(
+        start_date="2026-09-07",
+        end_date="2026-09-07",
+    )
+    assert [item["starts_at"][11:16] for item in monday] == [
+        "08:00",
+        "18:40",
+    ]
+    assert [item["category"] for item in monday] == [
+        "academy",
+        "registered",
+    ]
+    sunday = store.match_schedule(
+        start_date="2026-09-13",
+        end_date="2026-09-13",
+    )
+    assert sunday[0]["ends_at"][11:16] == "00:00"
+
+    with pytest.raises(ValueError, match="traslapados"):
+        store.replace_match_schedule_template([
+            {
+                "weekday": 2,
+                "starts_at": "10:00",
+                "duration_minutes": 60,
+            },
+            {
+                "weekday": 2,
+                "starts_at": "10:30",
+                "duration_minutes": 50,
+            },
+        ])
 
 
 def test_match_schedule_assigns_early_arrival_by_dominant_presence(tmp_path):

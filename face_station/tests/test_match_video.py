@@ -230,3 +230,94 @@ def test_runtime_retains_matching_proxy_and_exposes_it(tmp_path, monkeypatch):
         window_id,
         retained[0]["video_id"],
     ).is_file()
+
+
+def test_retained_video_links_recover_after_match_windows_are_recreated(tmp_path):
+    store = LocalStore(tmp_path / "data")
+    analysis_date = "2026-08-31"
+    starts_at = "2026-08-31T18:20:00-06:00"
+    finishes_at = "2026-08-31T18:25:00-06:00"
+    window_start = "2026-08-31T18:00:00-06:00"
+    window_end = "2026-08-31T18:50:00-06:00"
+    created = utc_now()
+
+    with store.connection(immediate=True) as db:
+        db.execute(
+            """
+            insert into match_analysis_days(
+                analysis_date,status,analysis_version,analyzed_at
+            ) values (?,'complete',?,?)
+            """,
+            (analysis_date, MATCH_ANALYSIS_VERSION, created),
+        )
+        cursor = db.execute(
+            """
+            insert into match_analysis_windows(
+                analysis_date,window_index,starts_at,ends_at,
+                window_type,window_status,created_at
+            ) values (?,?,?,?,?,?,?)
+            """,
+            (
+                analysis_date,
+                1,
+                window_start,
+                window_end,
+                "unscheduled",
+                "outside_schedule",
+                created,
+            ),
+        )
+        original_window_id = int(cursor.lastrowid)
+
+    job_path = tmp_path / "segment.mkv.job.json"
+    payload = {
+        "camera_key": "primary",
+        "camera_label": "ELP 1",
+        "filename": "segment.mkv",
+        "started_at": starts_at,
+        "finished_at": finishes_at,
+        "duration_seconds": 300,
+        "updated_at": created,
+        "evidence_status": "retained",
+        "evidence_video_path": str(tmp_path / "segment.mp4"),
+        "evidence_window_ids": [original_window_id],
+    }
+    store.upsert_match_evidence_video(job_path, payload)
+    assert len(store.match_evidence_videos_for_window(original_window_id)) == 1
+
+    with store.connection(immediate=True) as db:
+        db.execute(
+            "delete from match_analysis_windows where id=?",
+            (original_window_id,),
+        )
+        cursor = db.execute(
+            """
+            insert into match_analysis_windows(
+                analysis_date,window_index,starts_at,ends_at,
+                window_type,window_status,created_at
+            ) values (?,?,?,?,?,?,?)
+            """,
+            (
+                analysis_date,
+                1,
+                window_start,
+                window_end,
+                "unscheduled",
+                "outside_schedule",
+                created,
+            ),
+        )
+        recreated_window_id = int(cursor.lastrowid)
+
+    assert recreated_window_id != original_window_id
+    assert store.match_evidence_videos_for_window(recreated_window_id) == []
+
+    repaired = store.relink_match_evidence_windows()
+    assert repaired == {"analysis_date": "", "videos": 1, "links": 1}
+    assert len(store.match_evidence_videos_for_window(recreated_window_id)) == 1
+
+    # The durable job still contains the obsolete id. A startup index rebuild
+    # must recover the current relation from the recording interval.
+    rebuilt = store.rebuild_match_evidence_index([(job_path, payload)])
+    assert rebuilt == {"videos": 1, "links": 1}
+    assert len(store.match_evidence_videos_for_window(recreated_window_id)) == 1

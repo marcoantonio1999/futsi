@@ -9,7 +9,8 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: {
     outDir: resolve(__dirname, "../face_station/app/static-react"),
-    emptyOutDir: true,
+    // A separate, local publisher writes reviewed camera evidence here. Keep it across UI builds.
+    emptyOutDir: false,
     rollupOptions: {
       input: resolve(__dirname, "face-station/index.html"),
       output: {

@@ -7,21 +7,29 @@ import {
   Eye,
   ImageOff,
   Link2,
+  LoaderCircle,
+  Pencil,
   Search,
   ShieldX,
+  UserPlus,
   UserRound,
   UsersRound,
+  X,
 } from "lucide-react";
 import { stationApi, toQuery } from "./api";
 import { Button, EmptyState, FilterChip, LoadingState, panelClass } from "./components";
 import { compactNumber, identityTypeLabel, initials, localTime } from "./format";
-import { useDebouncedValue, useInfiniteTrigger } from "./hooks";
+import { useDebouncedValue, useEscape, useInfiniteTrigger } from "./hooks";
+import { QuickStudentModal } from "./QuickStudentModal";
+import { RegisteredPersonNameModal } from "./RegisteredPersonNameModal";
 import type {
   DetectionTarget,
   IdentityResponse,
   IdentityRow,
   IdentityStatus,
   IdentitySummary,
+  QuickStudentResponse,
+  RegisteredPersonRenameResponse,
   UnknownCatalogStatus,
   UnknownIdentityResponse,
   UnknownIdentityRow,
@@ -29,6 +37,11 @@ import type {
 } from "./types";
 
 const IDENTITY_BATCH_SIZE = 48;
+type QuickPersonType = "student" | "collaborator";
+type RegistrationSource = Pick<
+  UnknownIdentityRow,
+  "subject_id" | "temporary_name"
+>;
 const emptySummary: IdentitySummary = {
   identities: 0,
   ready: 0,
@@ -88,8 +101,10 @@ const unknownFilters: Array<{
 
 export function IdentityCatalogView({
   onOpenDetail,
+  onNotify,
 }: {
   onOpenDetail: (target: DetectionTarget) => void;
+  onNotify: (text: string, tone?: "success" | "error") => void;
 }) {
   const [status, setStatus] = useState<IdentityStatus>("all");
   const [unknownStatus, setUnknownStatus] = useState<UnknownCatalogStatus>("all");
@@ -105,7 +120,74 @@ export function IdentityCatalogView({
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [renameTarget, setRenameTarget] = useState<UnknownIdentityRow | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState("");
+  const [personRenameTarget, setPersonRenameTarget] = useState<IdentityRow | null>(null);
+  const [personRenaming, setPersonRenaming] = useState(false);
+  const [personRenameError, setPersonRenameError] = useState("");
+  const [registrationTarget, setRegistrationTarget] = useState<{
+    row: RegistrationSource;
+    personType: QuickPersonType;
+  } | null>(null);
+  const [creatingPerson, setCreatingPerson] = useState(false);
   const requestId = useRef(0);
+
+  const renameUnknown = useCallback(async (temporaryName: string) => {
+    if (!renameTarget || renaming) return;
+    setRenaming(true);
+    setRenameError("");
+    try {
+      const updated = await stationApi<UnknownIdentityRow>(
+        `/api/unknowns/${encodeURIComponent(renameTarget.subject_id)}/name`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ temporary_name: temporaryName }),
+        },
+      );
+      setUnknownRows((current) => current.map((row) => row.subject_id === renameTarget.subject_id
+        ? { ...row, temporary_name: updated.temporary_name, updated_at: updated.updated_at }
+        : row));
+      setRenameTarget(null);
+      onNotify(`Nombre actualizado a ${updated.temporary_name}.`);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "No se pudo renombrar el desconocido.";
+      setRenameError(message);
+      onNotify(message, "error");
+    } finally {
+      setRenaming(false);
+    }
+  }, [onNotify, renameTarget, renaming]);
+
+  const renameRegisteredPerson = useCallback(async (name: string) => {
+    if (!personRenameTarget || personRenaming) return;
+    setPersonRenaming(true);
+    setPersonRenameError("");
+    try {
+      const updated = await stationApi<RegisteredPersonRenameResponse>(
+        `/api/people/${encodeURIComponent(personRenameTarget.person_key)}/name`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ name }),
+        },
+      );
+      setRows((current) => current.map((row) => row.person_key === personRenameTarget.person_key
+        ? { ...row, name: updated.name }
+        : row));
+      setPersonRenameTarget(null);
+      onNotify(
+        updated.sync_pending
+          ? `Nombre actualizado a ${updated.name}; la sincronización central continuará en segundo plano.`
+          : `Nombre actualizado a ${updated.name}.`,
+      );
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "No se pudo corregir el nombre registrado.";
+      setPersonRenameError(message);
+      onNotify(message, "error");
+    } finally {
+      setPersonRenaming(false);
+    }
+  }, [onNotify, personRenameTarget, personRenaming]);
 
   const syncUnknownSummary = useCallback((next: UnknownIdentitySummary) => {
     setUnknownSummary(next);
@@ -178,6 +260,37 @@ export function IdentityCatalogView({
       if (id === requestId.current) setLoading(false);
     }
   }, [query, status, syncUnknownSummary, unknownStatus]);
+
+  const createPerson = useCallback(async (fullName: string, cropId: number) => {
+    if (!registrationTarget || creatingPerson) return;
+    const { row, personType } = registrationTarget;
+    const personLabel = personType === "student" ? "alumno" : "colaborador";
+    setCreatingPerson(true);
+    try {
+      const result = await stationApi<QuickStudentResponse>(
+        `/api/unknowns/${encodeURIComponent(row.subject_id)}/${personType === "student" ? "students" : "collaborators"}`,
+        {
+          method: "POST",
+          body: JSON.stringify({ full_name: fullName, crop_id: cropId }),
+        },
+      );
+      setRegistrationTarget(null);
+      await loadFirstPage();
+      onNotify(
+        `${result.person.name} quedó registrado como ${personLabel}. `
+        + "Su asistencia y sus recortes ya pertenecen a esta identidad.",
+      );
+    } catch (reason) {
+      onNotify(
+        reason instanceof Error
+          ? reason.message
+          : `No se pudo registrar el ${personLabel}.`,
+        "error",
+      );
+    } finally {
+      setCreatingPerson(false);
+    }
+  }, [creatingPerson, loadFirstPage, onNotify, registrationTarget]);
 
   useEffect(() => {
     void loadFirstPage();
@@ -266,6 +379,12 @@ export function IdentityCatalogView({
     setStatus(next);
   };
 
+  const startCollaboratorRegistration = () => {
+    setSearch("");
+    setUnknownStatus("review");
+    setStatus("unknown");
+  };
+
   const totalLocalIdentities = summary.identities + summary.unknown_total;
   const isUnknownView = status === "unknown";
 
@@ -273,10 +392,10 @@ export function IdentityCatalogView({
     <div>
       <header className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="text-[9px] font-extrabold uppercase tracking-widest text-emerald-700">
+          <p className="text-xs font-medium text-muted-foreground">
             Directorio sincronizado
           </p>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-zinc-900">
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-zinc-900">
             Base local de identidades
           </h1>
           <p className="mt-1 text-xs text-zinc-500">
@@ -284,13 +403,22 @@ export function IdentityCatalogView({
             por esta estación.
           </p>
         </div>
-        <div className="rounded-xl border border-emerald-950/10 bg-white px-4 py-2.5 text-right shadow-sm">
-          <span className="block text-[8px] font-extrabold uppercase tracking-wider text-zinc-400">
-            Registros locales
-          </span>
-          <strong className="mt-0.5 block text-xl tabular-nums text-emerald-900">
-            {compactNumber(totalLocalIdentities)}
-          </strong>
+        <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+          <Button
+            tone="primary"
+            onClick={startCollaboratorRegistration}
+            type="button"
+          >
+            <UserPlus size={14} /> Registrar colaborador
+          </Button>
+          <div className="rounded-lg border border-border bg-card px-4 py-2.5 text-right shadow-xs">
+            <span className="block text-[11px] font-medium text-muted-foreground">
+              Registros locales
+            </span>
+            <strong className="mt-0.5 block text-xl tabular-nums text-emerald-900">
+              {compactNumber(totalLocalIdentities)}
+            </strong>
+          </div>
         </div>
       </header>
 
@@ -433,6 +561,17 @@ export function IdentityCatalogView({
                   <UnknownIdentityCard
                     key={row.subject_id}
                     row={row}
+                    onRegisterNew={(personType) => setRegistrationTarget({
+                      row: {
+                        subject_id: row.subject_id,
+                        temporary_name: row.temporary_name,
+                      },
+                      personType,
+                    })}
+                    onRename={() => {
+                      setRenameError("");
+                      setRenameTarget(row);
+                    }}
                     onOpen={() => {
                       const month = row.last_seen_at.slice(0, 7);
                       if (/^\d{4}-\d{2}$/.test(month)) {
@@ -448,7 +587,14 @@ export function IdentityCatalogView({
                   />
                 ))
               : rows.map((row) => (
-                  <IdentityCard key={row.person_key} row={row} />
+                  <IdentityCard
+                    key={row.person_key}
+                    row={row}
+                    onRename={() => {
+                      setPersonRenameError("");
+                      setPersonRenameTarget(row);
+                    }}
+                  />
                 ))}
             {hasMore ? (
               <button
@@ -466,6 +612,43 @@ export function IdentityCatalogView({
           </div>
         )}
       </section>
+      {renameTarget ? (
+        <RenameUnknownModal
+          row={renameTarget}
+          saving={renaming}
+          error={renameError}
+          onClose={() => {
+            if (renaming) return;
+            setRenameError("");
+            setRenameTarget(null);
+          }}
+          onSave={(name) => void renameUnknown(name)}
+        />
+      ) : null}
+      {registrationTarget ? (
+        <QuickStudentModal
+          row={registrationTarget.row}
+          personType={registrationTarget.personType}
+          saving={creatingPerson}
+          onClose={() => {
+            if (!creatingPerson) setRegistrationTarget(null);
+          }}
+          onConfirm={(fullName, cropId) => void createPerson(fullName, cropId)}
+        />
+      ) : null}
+      {personRenameTarget ? (
+        <RegisteredPersonNameModal
+          currentName={personRenameTarget.name}
+          saving={personRenaming}
+          error={personRenameError}
+          onClose={() => {
+            if (personRenaming) return;
+            setPersonRenameError("");
+            setPersonRenameTarget(null);
+          }}
+          onSave={(name) => void renameRegisteredPerson(name)}
+        />
+      ) : null}
     </div>
   );
 }
@@ -495,20 +678,21 @@ function IdentityMetric({
   };
   return (
     <button
-      className={`rounded-xl border bg-white p-3.5 text-left shadow-sm transition hover:-translate-y-px hover:shadow-md ${active ? "border-emerald-400 ring-2 ring-emerald-100" : "border-emerald-950/10"}`}
+      className={`rounded-lg border bg-card p-3.5 text-left shadow-xs transition-colors hover:bg-muted/50 ${active ? "border-primary ring-1 ring-primary/20" : "border-border"}`}
+      aria-pressed={active}
       onClick={onClick}
       type="button"
     >
       <span
-        className={`inline-flex items-center gap-2 rounded-lg px-2 py-1 text-[9px] font-extrabold uppercase tracking-wide ${tones[tone]}`}
+        className={`inline-flex items-center gap-2 rounded-md px-2 py-1 text-xs font-medium ${tones[tone]}`}
       >
         {icon}
         {label}
       </span>
-      <strong className="mt-2 block text-2xl tabular-nums text-zinc-900">
+      <strong className="mt-2 block text-2xl font-semibold tabular-nums text-zinc-900">
         {compactNumber(value)}
       </strong>
-      <small className="mt-1 block truncate text-[9px] text-zinc-400">
+      <small className="mt-1 block truncate text-[11px] text-muted-foreground">
         {detail}
       </small>
     </button>
@@ -518,9 +702,13 @@ function IdentityMetric({
 function UnknownIdentityCard({
   row,
   onOpen,
+  onRename,
+  onRegisterNew,
 }: {
   row: UnknownIdentityRow;
   onOpen: () => void;
+  onRename: () => void;
+  onRegisterNew: (personType: QuickPersonType) => void;
 }) {
   const [imageFailed, setImageFailed] = useState(false);
   const meta = unknownStatusMeta(row.status);
@@ -532,9 +720,23 @@ function UnknownIdentityCard({
         ? `Fusionado en ${row.merged_into_name || row.merged_into || "otra identidad"}`
         : meta.detail;
   const canOpen = /^\d{4}-\d{2}/.test(row.last_seen_at || "");
+  const canRename = ["candidate", "consolidated", "ignored", "quarantined"].includes(row.status);
+  const canRegister = ["candidate", "consolidated"].includes(row.status);
 
   return (
-    <article className="grid min-h-32 min-w-0 grid-cols-[104px_minmax(0,1fr)] overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm transition hover:-translate-y-px hover:border-violet-200 hover:shadow-md">
+    <article
+      aria-label={`Abrir detalle de ${row.temporary_name}`}
+      className={`grid min-h-32 min-w-0 grid-cols-[104px_minmax(0,1fr)] overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-sm transition hover:-translate-y-px hover:border-violet-200 hover:shadow-md ${canOpen ? "cursor-pointer focus:outline-none focus:ring-2 focus:ring-violet-200" : ""}`}
+      onClick={() => canOpen && onOpen()}
+      onKeyDown={(event) => {
+        if (canOpen && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          onOpen();
+        }
+      }}
+      role={canOpen ? "button" : undefined}
+      tabIndex={canOpen ? 0 : undefined}
+    >
       <div className="relative min-h-32 overflow-hidden bg-gradient-to-br from-zinc-100 to-violet-50">
         {row.image_available && !imageFailed ? (
           <img
@@ -582,17 +784,148 @@ function UnknownIdentityCard({
             {localTime(row.last_seen_at)}
           </span>
         </div>
-        <Button
-          className="mt-auto min-h-7 w-full px-2 pt-1.5 text-[8px]"
-          disabled={!canOpen}
-          onClick={onOpen}
-          type="button"
-        >
-          <Eye size={10} />{" "}
-          {row.status === "archived" ? "Ver identidad final" : "Revisar recortes"}
-        </Button>
+        <div className={`mt-auto grid gap-1 ${canRename || canRegister ? "grid-cols-2" : "grid-cols-1"}`}>
+          <Button
+            className="min-h-7 w-full px-2 pt-1.5 text-[8px]"
+            disabled={!canOpen}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpen();
+            }}
+            type="button"
+          >
+            <Eye size={10} />{" "}
+            {row.status === "archived" ? "Ver final" : "Recortes"}
+          </Button>
+          {canRename ? (
+            <Button
+              className="min-h-7 w-full px-2 pt-1.5 text-[8px]"
+              onClick={(event) => {
+                event.stopPropagation();
+                onRename();
+              }}
+              type="button"
+            >
+              <Pencil size={10} /> Renombrar
+            </Button>
+          ) : null}
+          {canRegister ? (
+            <>
+              <Button
+                className="min-h-7 w-full px-1.5 pt-1.5 text-[8px]"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onRegisterNew("student");
+                }}
+                type="button"
+                aria-label={`Registrar ${row.temporary_name} como nuevo alumno`}
+              >
+                <UserPlus size={10} /> Nuevo alumno
+              </Button>
+              <Button
+                className="min-h-7 w-full px-1.5 pt-1.5 text-[8px]"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onRegisterNew("collaborator");
+                }}
+                type="button"
+                aria-label={`Registrar ${row.temporary_name} como nuevo colaborador`}
+              >
+                <UserPlus size={10} /> Nuevo colaborador
+              </Button>
+            </>
+          ) : null}
+        </div>
       </div>
     </article>
+  );
+}
+
+function RenameUnknownModal({
+  row,
+  saving,
+  error,
+  onClose,
+  onSave,
+}: {
+  row: UnknownIdentityRow;
+  saving: boolean;
+  error: string;
+  onClose: () => void;
+  onSave: (name: string) => void;
+}) {
+  const [name, setName] = useState(row.temporary_name);
+  const normalizedName = name.trim().replace(/\s+/g, " ");
+  const unchanged = normalizedName === row.temporary_name;
+  const valid = normalizedName.length >= 2 && normalizedName.length <= 120;
+  useEscape(onClose, !saving);
+
+  return (
+    <div
+      className="fixed inset-0 z-[70] grid place-items-center overflow-y-auto bg-emerald-950/75 p-4 backdrop-blur-sm"
+      onMouseDown={(event) => event.target === event.currentTarget && !saving && onClose()}
+      role="presentation"
+    >
+      <form
+        className="w-full max-w-md overflow-hidden rounded-2xl border border-white/20 bg-white shadow-2xl"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (valid && !unchanged && !saving) onSave(normalizedName);
+        }}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="rename-unknown-title"
+      >
+        <header className="flex items-start justify-between gap-3 border-b border-zinc-100 px-5 py-4">
+          <div className="min-w-0">
+            <p className="flex items-center gap-2 text-[9px] font-extrabold uppercase tracking-widest text-violet-700">
+              <Pencil size={13} /> Identidad local
+            </p>
+            <h2 id="rename-unknown-title" className="mt-1 text-lg font-bold tracking-tight text-zinc-900">
+              Renombrar desconocido
+            </h2>
+            <p className="mt-1 text-[11px] leading-5 text-zinc-500">
+              El nuevo nombre aparecerá también en su asistencia e historial de recortes.
+            </p>
+          </div>
+          <button
+            aria-label="Cerrar"
+            className="grid size-9 shrink-0 place-items-center rounded-lg border border-zinc-200 text-zinc-500 hover:bg-zinc-50"
+            disabled={saving}
+            onClick={onClose}
+            type="button"
+          >
+            <X size={16} />
+          </button>
+        </header>
+        <div className="p-5">
+          <label className="block text-[9px] font-extrabold uppercase tracking-wider text-zinc-500">
+            Nombre mostrado
+            <input
+              autoFocus
+              className="mt-1.5 min-h-11 w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 text-sm font-semibold normal-case tracking-normal text-zinc-900 outline-none transition focus:border-violet-400 focus:ring-2 focus:ring-violet-100"
+              disabled={saving}
+              maxLength={120}
+              onChange={(event) => setName(event.target.value)}
+              value={name}
+            />
+          </label>
+          <p className="mt-2 text-[10px] text-zinc-400">Identidad original: {row.temporary_name}</p>
+          {error ? (
+            <p className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[10px] font-semibold text-red-700">
+              {error}
+            </p>
+          ) : null}
+        </div>
+        <footer className="flex justify-end gap-2 border-t border-zinc-100 bg-zinc-50 px-5 py-4">
+          <Button disabled={saving} onClick={onClose} type="button">Cancelar</Button>
+          <Button disabled={!valid || unchanged || saving} tone="primary" type="submit">
+            {saving ? <LoaderCircle className="animate-spin" size={13} /> : <Pencil size={13} />}
+            {saving ? "Guardando..." : "Guardar nombre"}
+          </Button>
+        </footer>
+      </form>
+    </div>
   );
 }
 
@@ -643,7 +976,7 @@ function unknownStatusMeta(status: UnknownIdentityRow["status"]) {
   };
 }
 
-function IdentityCard({ row }: { row: IdentityRow }) {
+function IdentityCard({ row, onRename }: { row: IdentityRow; onRename: () => void }) {
   const ready = Boolean(row.reference_ready);
   const duplicate = Number(row.registration_count || 0) > 1;
   const [imageFailed, setImageFailed] = useState(false);
@@ -702,6 +1035,15 @@ function IdentityCard({ row }: { row: IdentityRow }) {
           >
             {duplicate ? `Duplicado · ${row.registration_count}` : "1 registro"}
           </span>
+          <button
+            className="grid size-6 shrink-0 place-items-center rounded-md border border-zinc-200 bg-white text-zinc-600 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-800"
+            onClick={onRename}
+            type="button"
+            aria-label={`Corregir nombre de ${row.name}`}
+            title="Corregir nombre"
+          >
+            <Pencil size={10} />
+          </button>
         </div>
       </div>
     </article>

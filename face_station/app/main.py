@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import mimetypes
 import os
@@ -8,19 +9,28 @@ import sys
 import time
 import webbrowser
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from .config import ConfigManager
+from .attendance_base_api import attendance_base_router
+from .age_review import unknown_age_review_router
+from .betis_academy import betis_academy_router
+from .betis_candidates import betis_candidate_router
+from .futsi_client import FutsiClient
 from .match_pricing import annotate_match_revenue
+from .nocturno_review import nocturno_review_router
 from .processor import StationRuntime
+from .synchronizer import MATCH_SCHEDULE_PENDING_STATE
+from .unassigned_comparison import unassigned_comparison_router
 
 
 STATIC_DIR = Path(__file__).with_name("static-react")
@@ -45,13 +55,48 @@ def configure_logging() -> None:
 configure_logging()
 
 
+def run_operation_schedule(stop: Event) -> None:
+    logger = logging.getLogger("futsi.face_station")
+    previous_mode = "capture" if runtime.running else "stopped"
+    while not stop.is_set():
+        config = config_manager.config
+        if config.capture_schedule_enabled and config.auto_start_engine:
+            now = datetime.now(timezone.utc)
+            mode = config.operation_mode(now)
+            if mode == "night" and not runtime._automatic_batch_due_date(now):
+                mode = "stopped"
+            if mode != previous_mode:
+                try:
+                    if runtime.running:
+                        runtime.stop()
+                    if not stop.is_set() and mode != "stopped":
+                        runtime.start()
+                    previous_mode = mode
+                    logger.info("Horario de la estación: %s", mode)
+                except Exception:
+                    logger.exception("No se pudo aplicar el horario de la estación")
+        else:
+            previous_mode = "capture" if runtime.running else "stopped"
+        stop.wait(5.0)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if config_manager.config.auto_start_engine:
+    config = config_manager.config
+    if config.auto_start_engine and not config.capture_schedule_enabled:
         runtime.start()
+    schedule_stop = Event()
+    schedule_thread = Thread(target=run_operation_schedule, args=(schedule_stop,), name="futsi-operation-schedule", daemon=True)
+    schedule_thread.start()
+    runtime.start_storage_maintenance()
     runtime.store.start_match_analysis(force=False)
-    yield
-    runtime.stop()
+    try:
+        yield
+    finally:
+        schedule_stop.set()
+        await run_in_threadpool(schedule_thread.join)
+        runtime.stop_storage_maintenance()
+        runtime.stop()
 
 
 app = FastAPI(
@@ -62,6 +107,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.include_router(attendance_base_router(runtime.store))
+app.include_router(betis_academy_router(runtime.store))
+app.include_router(betis_candidate_router(runtime.store))
+app.include_router(unknown_age_review_router(runtime.store))
+app.include_router(nocturno_review_router(runtime))
+app.include_router(unassigned_comparison_router(config_manager.data_dir))
 
 
 @app.get("/", include_in_schema=False)
@@ -77,13 +128,15 @@ def favicon():
 @app.get("/health")
 async def health():
     status = runtime.health_status()
-    return {
+    payload = {
         "ok": status["state"] not in {"error"},
         "running": status["running"],
         "state": status["state"],
         "camera_connected": status["camera_connected"],
         "online": status["online"],
     }
+    # A 200 with ok=false kept the supervisor from recovering a failed engine.
+    return JSONResponse(payload, status_code=503 if not payload["ok"] else 200)
 
 
 @app.get("/api/status")
@@ -115,14 +168,24 @@ async def update_config(request: Request):
             "tertiary_camera_roi_left", "tertiary_camera_roi_right",
             "processing_device",
             "detector_size", "processing_width", "preview_width", "preview_fps", "target_fps",
+            "recorded_detection_enabled", "recorded_video_dir",
+            "recorded_hot_video_dir", "recorded_hot_min_free_gb",
+            "recorded_hot_resume_free_gb",
+            "recorded_ffmpeg_path", "recorded_ffprobe_path",
+            "recorded_segment_minutes", "recorded_sample_fps",
+            "recorded_processing_width", "recorded_original_retention_hours",
+            "recorded_betis_review_min_face_size",
             "known_threshold", "min_margin", "unknown_threshold",
             "unknown_confirmation_threshold", "min_det_score", "min_face_size",
-            "detection_debounce_seconds", "capture_priority_start_hour",
+            "detection_debounce_seconds", "capture_schedule_enabled", "overnight_processing_enabled", "capture_priority_start_hour",
             "capture_priority_end_hour", "night_batch_start_time",
+            "nightly_age_classification_enabled", "nightly_age_classifier_python",
             "night_batch_atomic_commit_enabled",
             "night_embedding_batch_size",
+            "embedding_precompute_enabled", "embedding_cache_dir",
+            "embedding_precompute_idle_seconds",
             "batch_idle_seconds", "spool_jpeg_quality",
-            "bootstrap_interval_seconds",
+            "report_sync_interval_seconds",
             "quality_filter_enabled", "quality_model_path", "quality_max_yaw", "quality_max_pitch",
             "quality_max_roll", "quality_min_face_width", "quality_min_face_height",
             "quality_min_interocular", "quality_min_sharpness",
@@ -142,6 +205,9 @@ async def update_config(request: Request):
             set(patch) - {
                 "monthly_fee_amount", "match_fee_amount",
                 "match_day_fee_amount", "match_evening_fee_amount",
+                "embedding_precompute_enabled", "embedding_precompute_idle_seconds",
+                "nightly_age_classification_enabled", "nightly_age_classifier_python",
+                "recorded_betis_review_min_face_size",
             }
         )
         should_restart = bool(runtime.running and restart_required)
@@ -158,7 +224,10 @@ async def update_config(request: Request):
 
 @app.post("/api/engine/start")
 def start_engine():
-    runtime.start()
+    try:
+        runtime.start()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"started": True}
 
 
@@ -199,9 +268,27 @@ def cancel_manual_batch():
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@app.post("/api/batch/defer")
+def defer_night_batch():
+    """Keep remaining crops pending for the next night and resume capture."""
+    return runtime.request_defer_night_batch()
+
+
 @app.get("/api/dashboard")
 def dashboard(date: str = Query(pattern=r"^\d{4}-\d{2}-\d{2}$")):
     return runtime.dashboard(date)
+
+
+@app.get("/api/dashboard-images/{selected_date}/{kind}/{identifier:path}")
+def dashboard_image(selected_date: str, kind: str, identifier: str):
+    path = runtime.store.dashboard_image_path(selected_date, kind, identifier)
+    if not path:
+        raise HTTPException(status_code=404, detail="Imagen del día no disponible.")
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
 
 
 @app.get("/api/attendance/monthly")
@@ -246,13 +333,15 @@ def match_analysis(
             limit=limit,
         )
         config = config_manager.config
-        annotate_match_revenue(
-            payload,
-            day_fee_amount=config.match_day_fee_amount,
-            evening_fee_amount=config.match_evening_fee_amount,
-        )
-        payload["revenue_policy"]["match_fee_amount"] = config.match_fee_amount
-        return payload
+        return annotate_match_revenue(payload, match_fee_amount=config.match_fee_amount)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/match-analysis/expected-hours")
+def update_match_expected_hours(payload: dict):
+    try:
+        return runtime.store.set_match_expected_hours(payload.get("starts_at"), payload.get("ends_at"))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -275,6 +364,74 @@ def match_schedule(
         "start_date": start_date,
         "end_date": end_date,
     }
+
+
+@app.get("/api/match-schedule/template")
+def match_schedule_template():
+    return {
+        **runtime.store.match_schedule_template(),
+        "site_name": runtime.status().get("site_name", ""),
+        "sync_pending": bool(
+            runtime.store.runtime_state(
+                MATCH_SCHEDULE_PENDING_STATE,
+                "",
+            ).strip()
+        ),
+    }
+
+
+def _save_match_schedule_template(items: list[dict]) -> dict:
+    saved = runtime.store.replace_match_schedule_template(items)
+    runtime.store.set_runtime_state(
+        MATCH_SCHEDULE_PENDING_STATE,
+        json.dumps({"items": saved["items"]}, ensure_ascii=False),
+    )
+    config = config_manager.config
+    if not config.station_token or not config.api_url:
+        return {
+            **saved,
+            "site_name": runtime.status().get("site_name", ""),
+            "sync_pending": True,
+            "sync_error": "Falta conexión con FUTSI; el cambio quedó pendiente.",
+        }
+    try:
+        client = FutsiClient(
+            config.api_url,
+            config.station_token,
+            config.reference_proxy_url,
+        )
+        remote = client.update_match_schedule_template(saved["items"])
+        saved = runtime.store.replace_match_schedule_template(
+            remote.get("items", saved["items"])
+        )
+        runtime.store.set_runtime_state(MATCH_SCHEDULE_PENDING_STATE, "")
+        return {
+            **saved,
+            "site_id": remote.get("site_id"),
+            "site_name": remote.get("site_name") or runtime.status().get("site_name", ""),
+            "sync_pending": False,
+        }
+    except Exception as exc:
+        return {
+            **saved,
+            "site_name": runtime.status().get("site_name", ""),
+            "sync_pending": True,
+            "sync_error": str(exc),
+        }
+
+
+@app.put("/api/match-schedule/template")
+async def update_match_schedule_template(request: Request):
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise ValueError("La plantilla debe incluir una lista de horarios.")
+        return await run_in_threadpool(
+            _save_match_schedule_template,
+            payload["items"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/match-analysis/run")
@@ -333,12 +490,20 @@ def crop_queue(
     status: str = Query(default="active", pattern=r"^(active|pending|processing|error|all)$"),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=48, ge=1, le=100),
+    time_from: str | None = Query(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$"),
+    time_to: str | None = Query(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$"),
+    camera_key: str | None = Query(default=None, pattern=r"^(primary|secondary|tertiary)$"),
 ):
+    if time_from and time_to and time_from > time_to:
+        raise HTTPException(422, "La hora inicial debe ser anterior o igual a la hora final.")
     return runtime.store.crop_queue(
         selected_date=date,
         status=status,
         offset=offset,
         limit=limit,
+        time_from=time_from,
+        time_to=time_to,
+        camera_key=camera_key,
     )
 
 
@@ -438,6 +603,30 @@ async def rename_registered_person(person_key: str, request: Request):
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/unknowns/duplicates")
+def duplicate_review(
+    threshold: float = Query(default=0.60, ge=0.60, le=0.95),
+):
+    """Return read-only duplicate clusters backed by direct face evidence."""
+
+    return runtime.store.duplicate_review_clusters(threshold=threshold)
+
+
+@app.get("/api/unknown-references/{reference_id}/image")
+def unknown_reference_image(reference_id: int):
+    path = runtime.store.unknown_reference_image_path(reference_id)
+    if not path:
+        raise HTTPException(
+            status_code=404,
+            detail="Referencia facial no disponible.",
+        )
+    return FileResponse(
+        path,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
 
 
 @app.get("/api/unknowns/ignored")
@@ -633,9 +822,11 @@ def detection_detail(
     identifier: str,
     date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    months: int = Query(default=1, ge=1, le=6),
     cursor: str | None = Query(default=None, max_length=512),
     limit: int = Query(default=36, ge=1, le=100),
     include_all: bool = Query(default=False),
+    attendance_only: bool = Query(default=False),
 ):
     try:
         return runtime.store.detection_detail(
@@ -643,9 +834,11 @@ def detection_detail(
             identifier,
             date,
             selected_month=month,
+            selected_months=months,
             cursor=cursor,
             limit=limit,
             include_all_crops=include_all,
+            attendance_only=attendance_only,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="No se encontro la deteccion.") from exc
@@ -687,7 +880,7 @@ def local_image(kind: str, identifier: str):
     path = runtime.store.image_path(kind, identifier)
     if not path:
         raise HTTPException(status_code=404, detail="Imagen no disponible.")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=60"})
 
 
 @app.get("/api/stream.mjpg")
@@ -704,6 +897,23 @@ def preview_stream(
             time.sleep(1 / max(config_manager.config.preview_fps, 1))
 
     return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.get("/api/preview.jpg")
+def preview_image(
+    camera: str = Query(default="primary", pattern=r"^(primary|secondary|tertiary)$"),
+):
+    payload = runtime.latest_preview(camera)
+    if not payload:
+        raise HTTPException(status_code=503, detail="Vista previa todavia no disponible.")
+    return Response(
+        content=payload,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 @app.exception_handler(Exception)

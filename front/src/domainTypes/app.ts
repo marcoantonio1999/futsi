@@ -58,6 +58,28 @@ export type UnknownAttendanceRecord = {
   image_url?: string;
 };
 
+export type MatchScheduleTemplateItem = {
+  id?: number;
+  weekday: number;
+  starts_at: string;
+  ends_at?: string;
+  duration_minutes: number;
+  category: "academy" | "registered";
+  label: string;
+};
+
+export type MatchScheduleTemplateResponse = {
+  site_id: number;
+  site_name: string;
+  items: MatchScheduleTemplateItem[];
+  customized: boolean;
+  day_start: string;
+  day_end: string;
+  updated_at: string;
+  can_edit: boolean;
+  can_select_site: boolean;
+};
+
 export type DashboardSummary = {
   metrics: {
     active_sites: number;

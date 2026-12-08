@@ -4,9 +4,12 @@ import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass, fields
+from datetime import datetime
 from pathlib import Path
 from threading import RLock
 from urllib.parse import quote, urlsplit, urlunsplit
+
+from .time_utils import business_time
 
 
 def default_data_dir() -> Path:
@@ -26,7 +29,7 @@ class StationConfig:
     camera_url: str = "http://192.168.137.2:8080/stream.mjpg"
     camera_fallback_url: str = ""
     camera_id: str = "cancha_1"
-    camera_label: str = "Raspberry"
+    camera_label: str = "ELP 1"
     camera_async_mjpeg_enabled: bool = False
     camera_mjpeg_decode_reduction: int = 4
     camera_roi_left: float = 0.0
@@ -43,7 +46,7 @@ class StationConfig:
     tertiary_camera_url: str = ""
     tertiary_camera_fallback_url: str = ""
     tertiary_camera_id: str = "raspberry_cancha_2"
-    tertiary_camera_label: str = "Raspberry 2"
+    tertiary_camera_label: str = "ELP 2"
     tertiary_camera_async_mjpeg_enabled: bool = True
     tertiary_camera_mjpeg_decode_reduction: int = 2
     tertiary_camera_roi_left: float = 0.0
@@ -66,6 +69,7 @@ class StationConfig:
     recorded_segment_minutes: int = 5
     recorded_sample_fps: float = 2.0
     recorded_processing_width: int = 640
+    recorded_betis_review_min_face_size: int = 0
     recorded_original_retention_hours: int = 0
     known_threshold: float = 0.45
     min_margin: float = 0.03
@@ -95,14 +99,21 @@ class StationConfig:
     match_evening_fee_amount: float = 0.0
     candidate_ttl_minutes: int = 30
     detection_debounce_seconds: float = 2.0
+    capture_schedule_enabled: bool = False
+    overnight_processing_enabled: bool = True
     capture_priority_start_hour: int = 9
     capture_priority_end_hour: int = 23
     night_batch_start_time: str = "00:30"
+    nightly_age_classification_enabled: bool = False
+    nightly_age_classifier_python: str = ""
     night_batch_atomic_commit_enabled: bool = False
     night_embedding_batch_size: int = 1
+    embedding_precompute_enabled: bool = False
+    embedding_cache_dir: str = ""
+    embedding_precompute_idle_seconds: float = 2.0
     batch_idle_seconds: int = 10
     spool_jpeg_quality: int = 95
-    bootstrap_interval_seconds: int = 300
+    report_sync_interval_seconds: int = 300
     sync_interval_seconds: int = 10
     retention_days: int = 90
     auto_start_engine: bool = True
@@ -114,6 +125,10 @@ class StationConfig:
     def from_dict(cls, payload: dict) -> "StationConfig":
         allowed = {item.name for item in fields(cls)}
         values = {key: value for key, value in payload.items() if key in allowed}
+        values.setdefault(
+            "report_sync_interval_seconds",
+            payload.get("bootstrap_interval_seconds", 300),
+        )
         legacy_match_fee = values.get("match_fee_amount", 0.0)
         values.setdefault("match_day_fee_amount", legacy_match_fee)
         values.setdefault("match_evening_fee_amount", legacy_match_fee)
@@ -121,7 +136,22 @@ class StationConfig:
         config.validate()
         return config
 
+    def operation_mode(self, observed_at: datetime) -> str:
+        if not self.capture_schedule_enabled:
+            return "capture"
+        local = business_time(observed_at)
+        minute = local.hour * 60 + local.minute
+        if self.capture_priority_start_hour * 60 <= minute < self.capture_priority_end_hour * 60:
+            return "capture"
+        night_hour, night_minute = map(int, self.night_batch_start_time.split(":"))
+        if self.overnight_processing_enabled and minute >= night_hour * 60 + night_minute:
+            return "night"
+        return "stopped"
+
     def validate(self) -> None:
+        self.report_sync_interval_seconds = int(self.report_sync_interval_seconds)
+        if not 60 <= self.report_sync_interval_seconds <= 86400:
+            raise ValueError("report_sync_interval_seconds debe estar entre 60 y 86400.")
         self.api_url = self.api_url.rstrip("/")
         self.reference_proxy_url = str(self.reference_proxy_url).strip()
         if self.reference_proxy_url and not self.reference_proxy_url.startswith("https://"):
@@ -131,7 +161,7 @@ class StationConfig:
         if self.camera_fallback_url == self.camera_url:
             self.camera_fallback_url = ""
         self.camera_id = str(self.camera_id).strip() or "cancha_1"
-        self.camera_label = str(self.camera_label).strip() or "Raspberry"
+        self.camera_label = str(self.camera_label).strip() or "ELP 1"
         self.camera_async_mjpeg_enabled = self._as_bool(
             self.camera_async_mjpeg_enabled
         )
@@ -185,7 +215,7 @@ class StationConfig:
             str(self.tertiary_camera_id).strip() or "raspberry_cancha_2"
         )
         self.tertiary_camera_label = (
-            str(self.tertiary_camera_label).strip() or "Raspberry 2"
+            str(self.tertiary_camera_label).strip() or "ELP 2"
         )
         self.tertiary_camera_async_mjpeg_enabled = self._as_bool(
             self.tertiary_camera_async_mjpeg_enabled
@@ -283,6 +313,9 @@ class StationConfig:
                 "recorded_processing_width debe estar entre 320 y 1280."
             )
         self.recorded_processing_width = int(self.recorded_processing_width)
+        if not 0 <= int(self.recorded_betis_review_min_face_size) <= 128:
+            raise ValueError("El mínimo para candidatos de Betis debe estar entre 0 y 128 píxeles.")
+        self.recorded_betis_review_min_face_size = int(self.recorded_betis_review_min_face_size)
         if not 0 <= int(self.recorded_original_retention_hours) <= 168:
             raise ValueError(
                 "recorded_original_retention_hours debe estar entre 0 y 168."
@@ -350,16 +383,24 @@ class StationConfig:
             setattr(self, name, round(float(getattr(self, name)), 2))
         if not 1 <= int(self.candidate_ttl_minutes) <= 1440:
             raise ValueError("candidate_ttl_minutes debe estar entre 1 y 1440.")
-        if not 0 <= int(self.capture_priority_start_hour) <= 23:
+        self.capture_schedule_enabled = self._as_bool(self.capture_schedule_enabled)
+        self.overnight_processing_enabled = self._as_bool(self.overnight_processing_enabled)
+        self.capture_priority_start_hour = int(self.capture_priority_start_hour)
+        self.capture_priority_end_hour = int(self.capture_priority_end_hour)
+        if not 0 <= self.capture_priority_start_hour <= 23:
             raise ValueError("capture_priority_start_hour debe estar entre 0 y 23.")
-        if not 1 <= int(self.capture_priority_end_hour) <= 24:
+        if not 1 <= self.capture_priority_end_hour <= 24:
             raise ValueError("capture_priority_end_hour debe estar entre 1 y 24.")
-        if int(self.capture_priority_start_hour) >= int(self.capture_priority_end_hour):
+        if self.capture_priority_start_hour >= self.capture_priority_end_hour:
             raise ValueError("El horario prioritario de captura debe iniciar antes de terminar.")
         self.night_batch_start_time = self._validated_time(
             self.night_batch_start_time,
             "night_batch_start_time",
         )
+        self.nightly_age_classification_enabled = self._as_bool(self.nightly_age_classification_enabled)
+        self.nightly_age_classifier_python = str(self.nightly_age_classifier_python).strip()
+        if self.nightly_age_classification_enabled and not self.nightly_age_classifier_python:
+            raise ValueError("Configura el ejecutable de Python del clasificador de edades.")
         self.night_batch_atomic_commit_enabled = self._as_bool(
             self.night_batch_atomic_commit_enabled
         )
@@ -368,6 +409,11 @@ class StationConfig:
                 "night_embedding_batch_size debe ser 1, 8, 16, 32 o 64."
             )
         self.night_embedding_batch_size = int(self.night_embedding_batch_size)
+        self.embedding_precompute_enabled = self._as_bool(self.embedding_precompute_enabled)
+        self.embedding_cache_dir = str(self.embedding_cache_dir).strip()
+        self.embedding_precompute_idle_seconds = float(self.embedding_precompute_idle_seconds)
+        if not 0 <= self.embedding_precompute_idle_seconds <= 300:
+            raise ValueError("embedding_precompute_idle_seconds debe estar entre 0 y 300.")
         if not 0 <= int(self.batch_idle_seconds) <= 3600:
             raise ValueError("batch_idle_seconds debe estar entre 0 y 3600.")
         if not 85 <= int(self.spool_jpeg_quality) <= 100:

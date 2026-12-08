@@ -7,17 +7,30 @@ import json
 import os
 import sqlite3
 import time
+from calendar import monthrange
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
-from threading import Lock, RLock, Thread
+from stat import S_ISREG
+from threading import Event, Lock, RLock, Thread
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import numpy as np
 
+from .attendance_base import attendance_month_bounds
 from .daily_evidence import select_daily_evidence
-from .store_schema import SCHEMA_SQL
+from .duplicate_review import (
+    DUPLICATE_REVIEW_THRESHOLD,
+    build_duplicate_review_clusters,
+)
+from .match_expected_hours import MATCH_EXPECTED_HOURS_STATE_KEY, MatchExpectedHours
+from .store_schema import (
+    LOCAL_ROSTER_EXCLUSION_SCHEMA,
+    ROSTER_SYNC_PAUSED_KEY,
+    ROSTER_SYNC_PAUSE_TRIGGER_SQL,
+    SCHEMA_SQL,
+)
 from .time_utils import BUSINESS_TIME_ZONE, business_time
 from .unknown_gallery import (
     UNKNOWN_COHERENCE_THRESHOLD,
@@ -30,11 +43,25 @@ from .unknown_gallery import (
 UNKNOWN_INACTIVE_STATUSES = frozenset({"ignored", "quarantined"})
 MONTHLY_REVENUE_MIN_DAYS = 3
 MONTHLY_REGISTERED_REVENUE_MIN_DAYS = 1
-MATCH_ANALYSIS_VERSION = "match-window-v8-scheduled-rolling-window"
+MATCH_ANALYSIS_VERSION = "match-window-v10-editable-weekly-template"
 MATCH_WINDOW_MINUTES = 50
 MATCH_MIN_UNIQUE_PEOPLE = 10
 MATCH_SCHEDULE_TOLERANCE_MINUTES = 15
+MATCH_SCHEDULE_DAY_START_MINUTE = 8 * 60
+MATCH_SCHEDULE_DAY_END_MINUTE = 24 * 60
+MATCH_SCHEDULE_CATEGORIES = frozenset({"academy", "registered"})
+LOCAL_STUDENT_REFERENCE_PREFIX = "confirmed-local-student:"
 RETENTION_DELETE_BATCH_SIZE = 5_000
+RETENTION_CHECKPOINT_BATCH_SIZE = 512
+LEGACY_ATTENDANCE_GROUPS_PER_SWEEP = 512
+
+MATCH_SUMMER_COURSE_MONTHS = frozenset({7, 8})
+MATCH_SUMMER_COURSE_SLOTS = (
+    ("10:00", 60, "Curso de verano"),
+    ("11:00", 60, "Curso de verano"),
+    ("12:00", 60, "Curso de verano"),
+    ("13:00", 60, "Curso de verano"),
+)
 
 # Los equipos cambian cada jornada, pero estos bloques se repiten cada semana.
 # El indice usa datetime.date.weekday(): lunes=0, domingo=6.
@@ -141,6 +168,14 @@ class LocalStore:
         for folder in (self.faces_dir, self.spool_dir, self.references_dir, self.logs_dir):
             folder.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
+        # The daily attendance response preloads the file paths used by its
+        # thumbnails.  The browser can then fetch every image without opening
+        # one serialized SQLite transaction per card.
+        self._dashboard_image_cache_lock = RLock()
+        self._dashboard_image_cache: dict[
+            str,
+            dict[tuple[str, str], str],
+        ] = {}
         # Raw crop ingestion has its own serialized writer. Keeping it out of
         # ``_lock`` lets SQLite WAL accept captures while a long report keeps
         # the general store lock (and a read snapshot) open.
@@ -158,6 +193,26 @@ class LocalStore:
             "last_error": "",
         }
         self.initialize()
+
+    @classmethod
+    def for_existing_maintenance(cls, data_dir: Path) -> LocalStore:
+        """Open an existing station without rerunning migrations in another process."""
+        # Preserve the configured path: on Windows it may be a C: junction to F:.
+        # Stored crop paths use the configured spelling, not its resolved target.
+        root = Path(data_dir).absolute()
+        db_path = root / "station.sqlite3"
+        spool_dir = root / "crop-spool"
+        if not db_path.is_file() or not spool_dir.is_dir():
+            raise FileNotFoundError("La base local o la carpeta de recortes no existe.")
+        store = cls.__new__(cls)
+        store.data_dir = root
+        store.db_path = db_path
+        store.spool_dir = spool_dir
+        store.faces_dir = root / "faces"
+        store.references_dir = root / "references"
+        store.logs_dir = root / "logs"
+        store._lock = RLock()
+        return store
 
     @contextmanager
     def connection(self, *, immediate: bool = False):
@@ -178,11 +233,44 @@ class LocalStore:
             finally:
                 connection.close()
 
+    @contextmanager
+    def read_connection(self):
+        """Open a concurrent, read-only SQLite snapshot for UI reports.
+
+        Report reads must not wait for the process-wide store lock used to
+        serialize operational writes. SQLite WAL keeps this snapshot
+        consistent while capture and batch processing continue writing.
+        """
+        uri = f"file:{self.db_path.as_posix()}?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=30)
+        connection.row_factory = sqlite3.Row
+        connection.execute("pragma query_only = on")
+        connection.execute("pragma busy_timeout = 30000")
+        try:
+            yield connection
+        finally:
+            connection.close()
+
     def initialize(self) -> None:
         with self.connection() as db:
             db.executescript(SCHEMA_SQL)
+            self._ensure_local_roster_exclusion_schema(db)
+            db.execute(ROSTER_SYNC_PAUSE_TRIGGER_SQL)
             self._ensure_column(db, "people", "reference_available", "integer not null default 0")
             self._ensure_column(db, "people", "name_override", "text not null default ''")
+            self._ensure_column(db, "crop_processing_queue", "betis_review", "integer not null default 0")
+            self._ensure_column(
+                db,
+                "match_schedule",
+                "category",
+                "text not null default 'registered'",
+            )
+            self._ensure_column(
+                db,
+                "match_analysis_windows",
+                "category",
+                "text not null default 'registered'",
+            )
             db.execute(
                 """
                 update people set reference_available=1
@@ -316,6 +404,27 @@ class LocalStore:
                 """,
                 (str(key), str(value), utc_now()),
             )
+
+    def set_roster_sync_paused(self, paused: bool) -> None:
+        with self.connection(immediate=True) as db:
+            db.execute(ROSTER_SYNC_PAUSE_TRIGGER_SQL)
+            if paused:
+                db.execute(
+                    """insert into runtime_state(state_key,state_value,updated_at) values (?, '1', ?)
+                       on conflict(state_key) do update set state_value='1', updated_at=excluded.updated_at""",
+                    (ROSTER_SYNC_PAUSED_KEY, utc_now()),
+                )
+            else:
+                db.execute("delete from runtime_state where state_key=?", (ROSTER_SYNC_PAUSED_KEY,))
+
+    def claim_runtime_operation(self, key: str, value: str) -> bool:
+        """Durably claim a one-shot operation, including across process restarts."""
+        with self.connection(immediate=True) as db:
+            result = db.execute(
+                "insert or ignore into runtime_state(state_key,state_value,updated_at) values (?,?,?)",
+                (str(key), str(value), utc_now()),
+            )
+            return result.rowcount == 1
 
     def attendance_report_dates(self) -> list[str]:
         with self.connection() as db:
@@ -515,6 +624,60 @@ class LocalStore:
             (now,),
         )
 
+    @staticmethod
+    def _ensure_local_roster_exclusion_schema(db: sqlite3.Connection) -> None:
+        for statement in LOCAL_ROSTER_EXCLUSION_SCHEMA:
+            db.execute(statement)
+
+    def exclude_unobserved_students(self, expected: dict[str, str], *, reason: str) -> dict:
+        return self.exclude_unobserved_roster_people(expected, person_type="student", reason=reason)
+
+    def exclude_unobserved_roster_people(
+        self, expected: dict[str, str], *, person_type: str, reason: str
+    ) -> dict:
+        """Deactivate verified local roster entries without deleting them or their history."""
+        if person_type not in {"student", "collaborator"}:
+            raise ValueError("Tipo de persona no admitido para excluir del padrón local.")
+        entries = [(key, name.strip()) for key, name in expected.items()]
+        if not entries:
+            return {"excluded": 0, "deactivated": 0}
+        if not reason.strip() or any(not name for _, name in entries):
+            raise ValueError("Se requiere un motivo y el nombre exacto de cada registro.")
+        with self.connection(immediate=True) as db:
+            for key, expected_name in entries:
+                row = db.execute(
+                    """
+                    select p.name,p.person_type,p.active,
+                        (p.reference_available<>0 or p.photo_path<>'' or p.photo_url<>''
+                         or p.embedding is not null
+                         or exists (select 1 from daily_presence a where a.subject_key=p.person_key)
+                         or exists (select 1 from face_crops c where c.subject_kind='known' and c.subject_key=p.person_key)
+                         or exists (select 1 from known_references r where r.person_key=p.person_key)
+                          or exists (select 1 from unknown_subjects u where u.linked_person_key=p.person_key)
+                        ) as has_evidence
+                    from people p where p.person_key=?
+                    """,
+                    (key,),
+                ).fetchone()
+                if not row or row["person_type"] != person_type or row["name"].strip() != expected_name:
+                    raise ValueError(f"El registro {key} no coincide con el padrón verificado.")
+                if row["has_evidence"]:
+                    raise ValueError(f"El registro {key} tiene evidencia; no se excluyó ningún registro.")
+            self._ensure_local_roster_exclusion_schema(db)
+            db.executemany(
+                """
+                insert into local_roster_exclusions(person_key,expected_name,reason,created_at)
+                values (?,?,?,?)
+                on conflict(person_key) do update set expected_name=excluded.expected_name,reason=excluded.reason
+                """,
+                [(key, name, reason.strip(), utc_now()) for key, name in entries],
+            )
+            deactivated = db.executemany(
+                "update people set active=0 where person_key=? and active=1",
+                [(key,) for key, _ in entries],
+            ).rowcount
+        return {"excluded": len(entries), "deactivated": deactivated}
+
     def replace_bootstrap(
         self,
         people: list[dict],
@@ -524,7 +687,15 @@ class LocalStore:
         now = utc_now()
         keys = [person["key"] for person in people]
         with self.connection() as db:
-            db.execute("update people set active = 0")
+            # A locally confirmed portrait can be used while this station's remote
+            # catalog omits the student. An incoming record still takes precedence.
+            db.execute(
+                """update people set active=0 where not (
+                       person_type='student' and reference_available=1
+                       and photo_path<>'' and reference_version like ?
+                   )""",
+                (LOCAL_STUDENT_REFERENCE_PREFIX + "%",),
+            )
             for person in people:
                 reference_version = str(person.get("reference_version", "") or "")
                 reference_available = self._reference_is_available(person, reference_version)
@@ -1423,6 +1594,12 @@ class LocalStore:
         event_type: str,
         payload: dict,
     ) -> None:
+        if event_type == "known_event" and db.execute(
+            "select 1 from people where person_key=? and reference_version like ?",
+            (payload.get("person_key"), LOCAL_STUDENT_REFERENCE_PREFIX + "%"),
+        ).fetchone():
+            # These IDs are not verified against the API receiving event batches.
+            return
         now = utc_now()
         db.execute(
             """
@@ -1540,6 +1717,7 @@ class LocalStore:
                     float(item["det_score"]),
                     json.dumps(list(item["bbox"])),
                     json.dumps(points),
+                    int(bool(item.get("betis_review"))),
                     created_at,
                     created_at,
                 )
@@ -1568,8 +1746,8 @@ class LocalStore:
                         insert into crop_processing_queue
                             (captured_at,camera_key,camera_label,crop_path,file_bytes,
                              crop_width,crop_height,det_score,bbox_json,landmarks_json,
-                             status,created_at,updated_at)
-                        values (?,?,?,?,?,?,?,?,?,?,'pending',?,?)
+                             betis_review,status,created_at,updated_at)
+                        values (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)
                         """,
                         row_values,
                     )
@@ -1679,6 +1857,9 @@ class LocalStore:
         status: str = "active",
         offset: int = 0,
         limit: int = 48,
+        time_from: str | None = None,
+        time_to: str | None = None,
+        camera_key: str | None = None,
     ) -> dict:
         if status not in {"active", "pending", "processing", "error", "all"}:
             raise ValueError("Estado de cola no valido.")
@@ -1692,6 +1873,15 @@ class LocalStore:
         elif status != "all":
             clauses.append("status=?")
             params.append(status)
+        if time_from:
+            clauses.append("substr(captured_at,12,5)>=?")
+            params.append(time_from)
+        if time_to:
+            clauses.append("substr(captured_at,12,5)<=?")
+            params.append(time_to)
+        if camera_key:
+            clauses.append("camera_key=?")
+            params.append(camera_key)
         where = " and ".join(clauses)
         safe_offset = max(0, int(offset))
         safe_limit = max(1, min(int(limit), 100))
@@ -1714,7 +1904,7 @@ class LocalStore:
                     (*params, safe_limit, safe_offset),
                 )
             ]
-        return {
+        result = {
             "date": selected_date,
             "items": rows,
             "total": total,
@@ -1722,6 +1912,11 @@ class LocalStore:
             "limit": safe_limit,
             "summary": self.crop_queue_summary(selected_date),
         }
+        if time_from or time_to:
+            result["time_filter"] = {"from": time_from, "to": time_to}
+        if camera_key:
+            result["camera_key"] = camera_key
+        return result
 
     @staticmethod
     def _processing_crop_row(row: sqlite3.Row | dict) -> dict:
@@ -1741,6 +1936,18 @@ class LocalStore:
                 limit ?
                 """,
                 (safe_limit,),
+            ).fetchall()
+        return [self._processing_crop_row(row) for row in rows]
+
+    def pending_embedding_batch(
+        self, limit: int, *, after: tuple[str, int] = ("", 0),
+    ) -> list[dict]:
+        """Read a bounded indexed page without claiming or assigning any crop."""
+        with self.read_connection() as db:
+            rows = db.execute(
+                "select * from crop_processing_queue where status='pending' "
+                "and (captured_at,id) > (?,?) order by captured_at,id limit ?",
+                (str(after[0]), int(after[1]), max(1, min(int(limit), 64))),
             ).fetchall()
         return [self._processing_crop_row(row) for row in rows]
 
@@ -1980,28 +2187,175 @@ class LocalStore:
         return result
 
     def unassigned_summary(self) -> dict:
-        with self.connection() as db:
-            row = db.execute(
-                """
-                select count(*) as total,
-                       sum(case when status='pending' then 1 else 0 end) as pending,
-                       sum(case when status='resolved' then 1 else 0 end) as resolved,
-                       sum(case when status='discarded' then 1 else 0 end) as discarded,
-                       sum(case when status='pending' and reason='calidad_insuficiente'
-                                then 1 else 0 end) as low_quality,
-                       sum(case when status='pending' and reason like '%ambigu%'
-                                then 1 else 0 end) as ambiguous
-                from unassigned_crops
-                """
-            ).fetchone()
+        # Do not scan every wide row (including its 512-float embedding) while
+        # holding the process-wide writer lock.  On a production database this
+        # previously blocked model/reference loading for minutes whenever the
+        # UI polled /api/status.  Both grouped reads are covered by compact
+        # indexes and WAL gives the report a consistent concurrent snapshot.
+        with self.read_connection() as db:
+            status_counts = {
+                str(row["status"]): int(row["item_count"] or 0)
+                for row in db.execute(
+                    """
+                    select status,count(*) as item_count
+                    from unassigned_crops
+                    group by status
+                    """
+                )
+            }
+            pending_reasons = {
+                str(row["reason"]): int(row["item_count"] or 0)
+                for row in db.execute(
+                    """
+                    select reason,count(*) as item_count
+                    from unassigned_crops
+                    where status='pending'
+                    group by reason
+                    """
+                )
+            }
+        pending = int(status_counts.get("pending", 0))
+        resolved = int(status_counts.get("resolved", 0))
+        discarded = int(status_counts.get("discarded", 0))
         return {
-            "total": int(row["total"] or 0),
-            "pending": int(row["pending"] or 0),
-            "resolved": int(row["resolved"] or 0),
-            "discarded": int(row["discarded"] or 0),
-            "low_quality": int(row["low_quality"] or 0),
-            "ambiguous": int(row["ambiguous"] or 0),
+            "total": sum(status_counts.values()),
+            "pending": pending,
+            "resolved": resolved,
+            "discarded": discarded,
+            "low_quality": int(pending_reasons.get("calidad_insuficiente", 0)),
+            "ambiguous": sum(
+                count
+                for reason, count in pending_reasons.items()
+                if "ambigu" in reason
+            ),
         }
+
+    def prune_expired_unassigned_crops(
+        self,
+        *,
+        run_at: datetime | None = None,
+        batch_size: int = 250,
+        pause_seconds: float = 0.02,
+        dry_run: bool = False,
+        stop_event: Event | None = None,
+        max_rows: int | None = None,
+    ) -> dict:
+        """Remove unassigned crops older than one calendar month, in short batches.
+
+        Only images under this station's crop spool may be removed. Attendance,
+        selected evidence, references and active sync payloads are protected.
+        Missing images are safe to clean from the index as well.
+        """
+        local_now = business_time(run_at or datetime.now(BUSINESS_TIME_ZONE))
+        year = local_now.year if local_now.month > 1 else local_now.year - 1
+        month = local_now.month - 1 if local_now.month > 1 else 12
+        day = min(local_now.day, monthrange(year, month)[1])
+        cutoff_date = f"{year:04d}-{month:02d}-{day:02d}"
+        with self.read_connection() as db:
+            eligible = int(db.execute(
+                "select count(*) from unassigned_crops "
+                "where status='pending' and captured_at<?",
+                (cutoff_date,),
+            ).fetchone()[0])
+            protected_paths = set() if dry_run else self._protected_crop_paths(
+                db, within=self.spool_dir
+            )
+        result = {
+            "cutoff_date": cutoff_date,
+            "eligible": eligible,
+            "deleted": 0,
+            "files_deleted": 0,
+            "protected_or_unsafe": 0,
+            "file_errors": 0,
+            "dry_run": dry_run,
+            "stopped": False,
+        }
+        if dry_run or not eligible:
+            return result
+
+        spool_root = self.spool_dir.resolve()
+        safe_parents: dict[Path, bool] = {}
+        last_captured_at = ""
+        last_id = 0
+        safe_batch_size = max(1, min(int(batch_size), 1_000))
+        visited = 0
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                result["stopped"] = True
+                break
+            if max_rows is not None and visited >= max(0, int(max_rows)):
+                break
+            fetch_size = safe_batch_size if max_rows is None else min(
+                safe_batch_size, max(0, int(max_rows)) - visited
+            )
+            with self.read_connection() as db:
+                rows = [dict(row) for row in db.execute(
+                    """
+                    select id,captured_at,crop_path from unassigned_crops
+                    where status='pending' and captured_at<?
+                      and (captured_at,id)>(?,?)
+                    order by captured_at,id limit ?
+                    """,
+                    (cutoff_date, last_captured_at, last_id, fetch_size),
+                )]
+            if not rows:
+                break
+            visited += len(rows)
+            last_captured_at = str(rows[-1]["captured_at"])
+            last_id = int(rows[-1]["id"])
+            removable_ids: list[int] = []
+            for row in rows:
+                raw_path = Path(str(row["crop_path"]))
+                if not raw_path.is_absolute():
+                    result["protected_or_unsafe"] += 1
+                    continue
+                path = Path(os.path.normpath(str(raw_path)))
+                key = self._spool_alias_key(path, self.spool_dir, spool_root)
+                if not key or key in protected_paths:
+                    result["protected_or_unsafe"] += 1
+                    continue
+                if path.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+                    result["protected_or_unsafe"] += 1
+                    continue
+                try:
+                    if path.parent not in safe_parents:
+                        try:
+                            path.parent.resolve().relative_to(spool_root)
+                            safe_parents[path.parent] = True
+                        except ValueError:
+                            safe_parents[path.parent] = False
+                    if not safe_parents[path.parent]:
+                        result["protected_or_unsafe"] += 1
+                        continue
+                    try:
+                        # Unlink removes a symlink itself, never its target.
+                        path.unlink()
+                        result["files_deleted"] += 1
+                    except FileNotFoundError:
+                        pass
+                except OSError:
+                    result["file_errors"] += 1
+                    continue
+                removable_ids.append(int(row["id"]))
+            if removable_ids:
+                with self.connection() as db:
+                    result["deleted"] += self._delete_unassigned_ids(
+                        db, removable_ids, cutoff_date
+                    )
+            if pause_seconds > 0:
+                time.sleep(pause_seconds)
+        return result
+
+    @staticmethod
+    def _delete_unassigned_ids(
+        db: sqlite3.Connection, crop_ids: list[int], cutoff_date: str
+    ) -> int:
+        placeholders = ",".join("?" for _ in crop_ids)
+        return int(db.execute(
+            f"delete from unassigned_crops where id in ({placeholders}) "
+            "and status='pending' and captured_at<?",
+            (*crop_ids, cutoff_date),
+        ).rowcount)
 
     def unassigned_crop_image_path(self, crop_id: int) -> Path | None:
         with self.connection() as db:
@@ -2451,7 +2805,7 @@ class LocalStore:
         return {"discarded": len(discarded), "bytes_removed": bytes_removed}
 
     def crop_queue_image_path(self, crop_id: int) -> Path | None:
-        with self.connection() as db:
+        with self.read_connection() as db:
             row = db.execute(
                 "select crop_path from crop_processing_queue where id=?",
                 (int(crop_id),),
@@ -2584,6 +2938,88 @@ class LocalStore:
         if not valid:
             return [], np.empty((0, 512), dtype=np.float32)
         return [item[0] for item in valid], np.vstack([item[1] for item in valid]).astype(np.float32)
+
+    def duplicate_review_clusters(
+        self,
+        *,
+        threshold: float = DUPLICATE_REVIEW_THRESHOLD,
+    ) -> dict:
+        """Compare reviewable unknown galleries without changing identities."""
+
+        with self.connection() as db:
+            identity_rows = [
+                dict(row)
+                for row in db.execute(
+                    """
+                    select subject_id,temporary_name,status,best_quality,
+                           first_seen_at,last_seen_at,detection_count
+                    from unknown_subjects
+                    where status in ('candidate','consolidated')
+                      and linked_person_key is null
+                      and merged_into is null
+                    order by subject_id
+                    """
+                )
+            ]
+            reference_rows = [
+                dict(row)
+                for row in db.execute(
+                    """
+                    select reference.id as reference_id,
+                           reference.subject_id,
+                           reference.quality,
+                           reference.captured_at,
+                           reference.embedding
+                    from unknown_references reference
+                    join unknown_subjects subject
+                      on subject.subject_id=reference.subject_id
+                    where subject.status in ('candidate','consolidated')
+                      and subject.linked_person_key is null
+                      and subject.merged_into is null
+                    order by reference.subject_id,
+                             reference.quality desc,
+                             reference.id desc
+                    """
+                )
+            ]
+        embeddings = [
+            blob_embedding(row.pop("embedding"))
+            for row in reference_rows
+        ]
+        valid = [
+            (row, embedding)
+            for row, embedding in zip(reference_rows, embeddings)
+            if embedding is not None
+        ]
+        if valid:
+            filtered_rows = [item[0] for item in valid]
+            reference_matrix = np.vstack(
+                [item[1] for item in valid]
+            ).astype(np.float32)
+        else:
+            filtered_rows = []
+            reference_matrix = np.empty((0, 512), dtype=np.float32)
+        return build_duplicate_review_clusters(
+            identity_rows,
+            filtered_rows,
+            reference_matrix,
+            threshold=float(threshold),
+        )
+
+    def unknown_reference_image_path(self, reference_id: int) -> Path | None:
+        with self.connection() as db:
+            row = db.execute(
+                "select crop_path from unknown_references where id=?",
+                (int(reference_id),),
+            ).fetchone()
+        if not row or not row[0]:
+            return None
+        path = Path(row[0]).resolve()
+        try:
+            path.relative_to(self.faces_dir.resolve())
+        except ValueError:
+            return None
+        return path if path.is_file() else None
 
     def candidate_database(
         self,
@@ -4236,6 +4672,37 @@ class LocalStore:
                 """,
                 (target_subject_id, now, *canonical_sources),
             )
+            remaining_sources = {
+                "references": int(
+                    db.execute(
+                        f"select count(*) from unknown_references where subject_id in ({','.join('?' for _ in canonical_sources)})",
+                        canonical_sources,
+                    ).fetchone()[0]
+                ),
+                "crops": int(
+                    db.execute(
+                        f"select count(*) from face_crops where subject_kind='unknown' and subject_key in ({','.join('?' for _ in canonical_sources)})",
+                        canonical_sources,
+                    ).fetchone()[0]
+                ),
+                "presence": int(
+                    db.execute(
+                        f"select count(*) from daily_presence where subject_kind='unknown' and subject_key in ({','.join('?' for _ in canonical_sources)})",
+                        canonical_sources,
+                    ).fetchone()[0]
+                ),
+                "daily_stats": int(
+                    db.execute(
+                        f"select count(*) from daily_detection_stats where subject_kind='unknown' and subject_key in ({','.join('?' for _ in canonical_sources)})",
+                        canonical_sources,
+                    ).fetchone()[0]
+                ),
+            }
+            if any(remaining_sources.values()):
+                raise RuntimeError(
+                    "La verificacion dirigida de la union encontro filas sin "
+                    f"reasignar: {remaining_sources}"
+                )
             if verify_integrity:
                 integrity = db.execute("pragma integrity_check").fetchone()[0]
                 if integrity != "ok":
@@ -4601,9 +5068,39 @@ class LocalStore:
         except (OSError, RuntimeError, ValueError):
             return ""
 
+    @staticmethod
+    def _spool_alias_key(
+        value: str | Path, configured_root: Path, resolved_root: Path
+    ) -> str:
+        """Use one key for both a configured junction and its physical target."""
+        raw = os.path.normcase(os.path.normpath(str(value or "")))
+        configured_prefix = os.path.normcase(
+            os.path.normpath(str(configured_root))
+        ) + os.sep
+        resolved_prefix = os.path.normcase(str(resolved_root)) + os.sep
+        if raw.startswith(configured_prefix):
+            return resolved_prefix + raw[len(configured_prefix):]
+        if raw.startswith(resolved_prefix):
+            return raw
+        return ""
+
     @classmethod
-    def _protected_crop_paths(cls, db: sqlite3.Connection) -> set[str]:
+    def _protected_crop_paths(
+        cls, db: sqlite3.Connection, *, within: Path | None = None
+    ) -> set[str]:
         protected: set[str] = set()
+        resolved_within = within.resolve() if within is not None else None
+
+        def add_path(value: str) -> None:
+            if within is not None and resolved_within is not None:
+                key = cls._spool_alias_key(value, within, resolved_within)
+                if key:
+                    protected.add(key)
+            else:
+                key = cls._path_key(value)
+                if key:
+                    protected.add(key)
+
         queries = (
             "select crop_path from unknown_references where trim(crop_path)<>''",
             "select crop_path from known_references where trim(crop_path)<>''",
@@ -4620,9 +5117,7 @@ class LocalStore:
         )
         for query in queries:
             for row in db.execute(query):
-                key = cls._path_key(row["crop_path"])
-                if key:
-                    protected.add(key)
+                add_path(row["crop_path"])
         for row in db.execute(
             """
             select payload_json from sync_queue
@@ -4634,10 +5129,124 @@ class LocalStore:
             except (TypeError, ValueError, json.JSONDecodeError):
                 continue
             for value in cls._iter_json_strings(payload):
-                key = cls._path_key(value)
-                if key:
-                    protected.add(key)
+                add_path(value)
         return protected
+
+    @staticmethod
+    def _attendance_crop_file_exists(crop_path: object, faces_root: Path) -> bool:
+        if not crop_path:
+            return False
+        try:
+            path = Path(str(crop_path)).resolve()
+            if not path.is_relative_to(faces_root):
+                return False
+            info = path.stat()
+            return S_ISREG(info.st_mode) and info.st_size > 0
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    @staticmethod
+    def _attendance_crop_priority(row: dict) -> tuple[int, float, str, int]:
+        return (
+            -int(bool(row.get("quality_pass"))),
+            -float(row.get("quality") or 0.0),
+            str(row["seen_at"]),
+            int(row["id"]),
+        )
+
+    @classmethod
+    def _pick_attendance_evidence(cls, rows: list[dict], faces_root: Path) -> dict | None:
+        # Quality is a preference for a photo already assigned to this attendance,
+        # never an instruction to admit it to a recognition gallery.
+        return next((
+            row for row in sorted(rows, key=cls._attendance_crop_priority)
+            if row.get("evidence_reason") != "manual_rejected"
+            and cls._attendance_crop_file_exists(row["crop_path"], faces_root)
+        ), None)
+
+    @staticmethod
+    def _recorded_attendance_exists(
+        db: sqlite3.Connection, kind: str, subject_key: str, day: str,
+    ) -> bool:
+        return db.execute(
+            """
+            select 1 from daily_presence p
+            where p.subject_kind=? and p.subject_key=? and p.presence_date=?
+              and not exists (
+                  select 1 from unknown_subjects u
+                  where p.subject_kind='unknown' and u.subject_id=p.subject_key
+                    and u.status in ('ignored','quarantined','archived','merged')
+              )
+            limit 1
+            """,
+            (kind, subject_key, day),
+        ).fetchone() is not None
+
+    @classmethod
+    def _selected_attendance_file_exists(
+        cls, db: sqlite3.Connection, faces_root: Path, kind: str, subject_key: str, day: str,
+    ) -> bool:
+        return any(
+            cls._attendance_crop_file_exists(row["crop_path"], faces_root)
+            for row in db.execute(
+                """
+                select crop_path from face_crops
+                where subject_kind=? and subject_key=?
+                  and seen_at>=? and seen_at<date(?, '+1 day')
+                  and evidence_selected=1 and evidence_reason<>'manual_rejected'
+                """,
+                (kind, subject_key, day, day),
+            )
+        )
+
+    @classmethod
+    def _best_attendance_photo(
+        cls, db: sqlite3.Connection, faces_root: Path, kind: str, subject_key: str, day: str,
+    ) -> dict | None:
+        # Only inspect indexed rows already assigned to this person on this date.
+        return next((
+            dict(row) for row in db.execute(
+                """
+                select id,seen_at,crop_path,camera,quality_pass,quality
+                from face_crops
+                where subject_kind=? and subject_key=?
+                  and seen_at>=? and seen_at<date(?, '+1 day')
+                  and evidence_reason<>'manual_rejected'
+                order by quality_pass desc,quality desc,seen_at,id
+                """,
+                (kind, subject_key, day, day),
+            )
+            if cls._attendance_crop_file_exists(row["crop_path"], faces_root)
+        ), None)
+
+    @staticmethod
+    def _set_daily_attendance_photo(
+        db: sqlite3.Connection, kind: str, subject_key: str, day: str,
+        best: dict | None, curated_at: str,
+    ) -> None:
+        best_id = best["id"] if best else None
+        passed = bool(best and best["quality_pass"])
+        db.execute(
+            """
+            update face_crops
+            set evidence_selected=case when id=? then 1 else 0 end,
+                evidence_reason=case
+                    when id=? then ?
+                    when quality_pass=0 then 'quality_rejected'
+                    when ? then 'attendance_redundant'
+                    else 'file_unavailable'
+                end,
+                evidence_score=case when id=? then quality else 0 end,
+                evidence_curated_at=?
+            where subject_kind=? and subject_key=?
+              and seen_at>=? and seen_at<date(?, '+1 day')
+              and evidence_reason<>'manual_rejected'
+            """,
+            (
+                best_id, best_id, "attendance_best" if passed else "attendance_fallback",
+                passed, best_id, curated_at, kind, subject_key, day, day,
+            ),
+        )
 
     def curate_daily_evidence(
         self,
@@ -4648,7 +5257,8 @@ class LocalStore:
         """Select a compact, auditable evidence set for every identity on a day.
 
         This operation only changes selection metadata. Files and crop rows are
-        kept intact during the safety window.
+        kept intact during the safety window. A confirmed attendance uses one
+        same-day photo, independently of how many gallery references are kept.
         """
         try:
             datetime.strptime(str(selected_date), "%Y-%m-%d")
@@ -4656,13 +5266,14 @@ class LocalStore:
             raise ValueError("Fecha de evidencia no valida.") from exc
         safe_limit = max(1, int(limit))
         curated_at = utc_now()
+        faces_root = self.faces_dir.resolve()
         with self.connection(immediate=True) as db:
             rows = [
                 dict(row)
                 for row in db.execute(
                     """
                     select id,subject_key,subject_kind,seen_at,crop_path,
-                           quality,camera,embedding,quality_pass,quality_json
+                           quality,camera,quality_pass,evidence_reason
                     from face_crops
                     where substr(seen_at,1,10)=?
                       and evidence_reason<>'manual_rejected'
@@ -4671,7 +5282,26 @@ class LocalStore:
                     (str(selected_date),),
                 )
             ]
-            protected_paths = self._protected_crop_paths(db)
+            protected_paths: set[str] | None = None
+            presence_by_subject = {
+                (str(row["subject_kind"]), str(row["subject_key"])): row
+                for row in db.execute(
+                    """
+                    select p.subject_kind,p.subject_key,
+                           sum(p.detection_count) as detections,
+                           min(p.first_seen_at) as first_seen_at,
+                           max(p.last_seen_at) as last_seen_at,
+                           not exists (
+                               select 1 from unknown_subjects u
+                               where p.subject_kind='unknown' and u.subject_id=p.subject_key
+                                 and u.status in ('ignored','quarantined','archived','merged')
+                           ) as keep_evidence
+                    from daily_presence p where p.presence_date=?
+                    group by p.subject_kind,p.subject_key
+                    """,
+                    (str(selected_date),),
+                )
+            }
             groups: dict[tuple[str, str], list[dict]] = {}
             for row in rows:
                 groups.setdefault(
@@ -4682,6 +5312,7 @@ class LocalStore:
             selected_total = 0
             protected_total = 0
             quality_rejected_total = 0
+            attendance_fallback_total = 0
             group_reports: list[dict] = []
             for (kind, subject_key), group_rows in groups.items():
                 eligible_rows = [
@@ -4694,85 +5325,80 @@ class LocalStore:
                     for row in group_rows
                     if int(row.get("quality_pass") or 0) != 1
                 ]
-                required_ids = [
-                    int(row["id"])
-                    for row in eligible_rows
-                    if self._path_key(row["crop_path"]) in protected_paths
-                ]
-                effective_limit = max(safe_limit, len(required_ids))
-                selection = select_daily_evidence(
-                    [
-                        {
-                            "id": int(row["id"]),
-                            "captured_at": row["seen_at"],
-                            "camera": row["camera"],
-                            "quality": float(row["quality"] or 0.0),
-                            "embedding": blob_embedding(row.get("embedding")),
-                        }
-                        for row in eligible_rows
-                    ],
-                    limit=effective_limit,
-                    required_ids=required_ids,
-                )
-                decisions = {
-                    int(decision.candidate_id): decision
-                    for decision in selection.decisions
-                }
-                db.executemany(
-                    """
-                    update face_crops
-                    set evidence_selected=?,evidence_reason=?,evidence_score=?,
-                        evidence_curated_at=?
-                    where id=?
-                    """,
-                    [
-                        (
-                            int(decision.retained),
-                            decision.reason,
-                            float(decision.selection_score or 0.0),
-                            curated_at,
-                            crop_id,
+                presence = presence_by_subject.get((kind, subject_key))
+                fallback = False
+                protected_count = 0
+                if presence is not None and presence["keep_evidence"]:
+                    effective_limit = 1
+                    best = self._pick_attendance_evidence(group_rows, faces_root)
+                    self._set_daily_attendance_photo(db, kind, subject_key, selected_date, best, curated_at)
+                    retained_count = int(best is not None)
+                    fallback = best is not None and not bool(best["quality_pass"])
+                else:
+                    # Without confirmed attendance the existing audit selection is unchanged.
+                    if eligible_rows and protected_paths is None:
+                        protected_paths = self._protected_crop_paths(db)
+                    required_ids = [
+                        int(row["id"]) for row in eligible_rows
+                        if self._path_key(row["crop_path"]) in (protected_paths or ())
+                    ]
+                    protected_count = len(required_ids)
+                    effective_limit = max(safe_limit, protected_count)
+                    embeddings = {
+                        row["id"]: row["embedding"] for row in db.execute(
+                            """
+                            select id,embedding from face_crops
+                            where subject_kind=? and subject_key=? and quality_pass=1
+                              and seen_at>=? and seen_at<date(?, '+1 day')
+                              and evidence_reason<>'manual_rejected'
+                            """,
+                            (kind, subject_key, selected_date, selected_date),
                         )
-                        for crop_id, decision in decisions.items()
-                    ],
-                )
-                if quality_rejected_rows:
+                    } if eligible_rows else {}
+                    selection = select_daily_evidence(
+                        [
+                            {
+                                "id": int(row["id"]),
+                                "captured_at": row["seen_at"],
+                                "camera": row["camera"],
+                                "quality": float(row["quality"] or 0.0),
+                                "embedding": blob_embedding(embeddings.get(row["id"])),
+                            }
+                            for row in eligible_rows
+                        ],
+                        limit=effective_limit,
+                        required_ids=required_ids,
+                    )
+                    retained_count = len(selection.retained_ids)
                     db.executemany(
                         """
-                        update face_crops
-                        set evidence_selected=0,
-                            evidence_reason='quality_rejected',
-                            evidence_score=0,
-                            evidence_curated_at=?
-                        where id=? and evidence_reason<>'manual_rejected'
+                        update face_crops set evidence_selected=?,evidence_reason=?,
+                            evidence_score=?,evidence_curated_at=? where id=?
                         """,
                         [
-                            (curated_at, int(row["id"]))
+                            (
+                                int(decision.retained), decision.reason,
+                                float(decision.selection_score or 0.0), curated_at,
+                                int(decision.candidate_id),
+                            )
+                            for decision in selection.decisions
+                        ] + [
+                            (0, "quality_rejected", 0.0, curated_at, int(row["id"]))
                             for row in quality_rejected_rows
                         ],
                     )
-                retained_count = int(selection.summary.retained_count)
+                attendance_fallback_total += int(fallback)
                 selected_total += retained_count
-                protected_total += len(required_ids)
+                protected_total += protected_count
                 quality_rejected_total += len(quality_rejected_rows)
 
-                presence = db.execute(
-                    """
-                    select coalesce(sum(detection_count),0) as detections,
-                           min(first_seen_at) as first_seen_at,
-                           max(last_seen_at) as last_seen_at
-                    from daily_presence
-                    where subject_key=? and subject_kind=? and presence_date=?
-                    """,
-                    (subject_key, kind, str(selected_date)),
-                ).fetchone()
                 crop_first = str(group_rows[0]["seen_at"] or "")
                 crop_last = str(group_rows[-1]["seen_at"] or "")
                 first_values = [
                     value
                     for value in (
                         crop_first,
-                        str(presence["first_seen_at"] or ""),
+                        str(presence["first_seen_at"] or "") if presence is not None else "",
                     )
                     if value
                 ]
@@ -4780,13 +5406,13 @@ class LocalStore:
                     value
                     for value in (
                         crop_last,
-                        str(presence["last_seen_at"] or ""),
+                        str(presence["last_seen_at"] or "") if presence is not None else "",
                     )
                     if value
                 ]
                 detection_count = max(
                     len(group_rows),
-                    int(presence["detections"] or 0),
+                    int(presence["detections"] or 0) if presence is not None else 0,
                 )
                 db.execute(
                     """
@@ -4834,8 +5460,9 @@ class LocalStore:
                         "candidates": len(group_rows),
                         "eligible": len(eligible_rows),
                         "quality_rejected": len(quality_rejected_rows),
+                        "attendance_fallback": int(fallback),
                         "selected": retained_count,
-                        "protected": len(required_ids),
+                        "protected": protected_count,
                         "limit": effective_limit,
                     }
                 )
@@ -4847,6 +5474,7 @@ class LocalStore:
             "selected": selected_total,
             "redundant": max(0, len(rows) - selected_total),
             "quality_rejected": quality_rejected_total,
+            "attendance_fallback": attendance_fallback_total,
             "protected": protected_total,
             "limit": safe_limit,
             "curated_at": curated_at,
@@ -5224,6 +5852,61 @@ class LocalStore:
             "items": reports,
         }
 
+    def compact_legacy_attendance_evidence(
+        self, *, max_groups: int = LEGACY_ATTENDANCE_GROUPS_PER_SWEEP,
+    ) -> dict:
+        """Reduce old selections a few groups at a time; the normal sweep moves files."""
+        today = datetime.now(BUSINESS_TIME_ZONE).date().isoformat()
+        with self.read_connection() as db:
+            groups = [tuple(row) for row in db.execute(
+                """
+                select s.subject_kind,s.subject_key,s.evidence_date
+                from daily_detection_stats s
+                where s.evidence_date<? and s.retained_count>1
+                  and s.subject_kind in ('known','unknown')
+                  and exists (
+                      select 1 from daily_presence p
+                      where p.subject_key=s.subject_key and p.subject_kind=s.subject_kind
+                        and p.presence_date=s.evidence_date
+                  )
+                  and not exists (
+                      select 1 from unknown_subjects u
+                      where s.subject_kind='unknown' and u.subject_id=s.subject_key
+                        and u.status in ('ignored','quarantined','archived','merged')
+                  )
+                  and not exists (
+                      select 1 from crop_processing_stats q
+                      where q.capture_date=s.evidence_date and q.item_count>0
+                        and q.status in ('pending','processing')
+                  )
+                order by s.evidence_date,s.subject_kind,s.subject_key
+                limit ?
+                """,
+                (today, max(0, min(int(max_groups), LEGACY_ATTENDANCE_GROUPS_PER_SWEEP))),
+            )]
+        selected = 0
+        compacted = 0
+        faces_root = self.faces_dir.resolve()
+        curated_at = utc_now()
+        for offset in range(0, len(groups), 32):
+            with self.connection(immediate=True) as db:
+                for kind, subject_key, day in groups[offset:offset + 32]:
+                    if not self._recorded_attendance_exists(db, kind, subject_key, day):
+                        continue
+                    best = self._best_attendance_photo(db, faces_root, kind, subject_key, day)
+                    self._set_daily_attendance_photo(db, kind, subject_key, day, best, curated_at)
+                    count = int(best is not None)
+                    db.execute(
+                        """
+                        update daily_detection_stats set retained_count=?,curated_at=?
+                        where subject_kind=? and subject_key=? and evidence_date=?
+                        """,
+                        (count, curated_at, kind, subject_key, day),
+                    )
+                    selected += count
+                    compacted += 1
+        return {"groups": compacted, "selected": selected}
+
     def _retention_candidates(
         self,
         db: sqlite3.Connection,
@@ -5244,10 +5927,11 @@ class LocalStore:
         }
         candidates = []
         faces_root = self.faces_dir.resolve()
+        best_by_attendance_day: dict[tuple[str, str, str], dict] = {}
         selected_columns = (
             "*"
             if include_audit_rows
-            else "id,subject_key,subject_kind,seen_at,crop_path"
+            else "id,subject_key,subject_kind,seen_at,crop_path,quality_pass,quality,evidence_reason"
         )
         for row in db.execute(
             f"""
@@ -5265,8 +5949,6 @@ class LocalStore:
                 key: row_payload[key]
                 for key in ("id", "subject_key", "subject_kind", "seen_at", "crop_path")
             }
-            if include_audit_rows:
-                item["audit_row"] = self._merge_audit_row(row)
             evidence_date = str(item["seen_at"])[:10]
             if evidence_date in incomplete_dates:
                 continue
@@ -5285,8 +5967,25 @@ class LocalStore:
                 item["file_bytes"] = int(path.stat().st_size)
             except OSError:
                 continue
+            if include_audit_rows:
+                item["audit_row"] = self._merge_audit_row(row)
             candidates.append(item)
-        return candidates
+            if row_payload["evidence_reason"] != "manual_rejected" and item["file_bytes"] > 0:
+                group = (item["subject_kind"], item["subject_key"], evidence_date)
+                previous = best_by_attendance_day.get(group)
+                if previous is None or self._attendance_crop_priority(
+                    row_payload
+                ) < self._attendance_crop_priority(previous):
+                    best_by_attendance_day[group] = row_payload
+
+        # Older curation runs could leave a real attendance without any
+        # selected photos. Do not let the sweep remove its last usable crop.
+        protected_ids = {
+            int(row["id"]) for group, row in best_by_attendance_day.items()
+            if self._recorded_attendance_exists(db, *group)
+            and not self._selected_attendance_file_exists(db, faces_root, *group)
+        }
+        return [item for item in candidates if int(item["id"]) not in protected_ids]
 
     def retention_preview(
         self,
@@ -5378,6 +6077,94 @@ class LocalStore:
                 ).rowcount
             )
         return deleted
+
+    def _retention_item_batches(self, run_id: str, states: tuple[str, ...]):
+        """Read short snapshots; never hold a SQLite transaction over file I/O."""
+        batch_size = max(1, int(RETENTION_CHECKPOINT_BATCH_SIZE))
+        placeholders = ",".join("?" for _ in states)
+        after_id = None
+        while True:
+            params: list[object] = [run_id, *states]
+            after_clause = ""
+            if after_id is not None:
+                after_clause = " and face_crop_id>?"
+                params.append(after_id)
+            params.append(batch_size)
+            with self.read_connection() as db:
+                rows = [dict(row) for row in db.execute(
+                    "select * from evidence_retention_items where run_id=? "
+                    f"and state in ({placeholders}){after_clause} "
+                    "order by face_crop_id limit ?", params,
+                )]
+            if not rows:
+                return
+            after_id = int(rows[-1]["face_crop_id"])
+            yield rows
+
+    def _checkpoint_retention_items(
+        self, run_id: str, crop_ids: list[int], state: str,
+    ) -> None:
+        """One durable checkpoint per file batch, not one per file.
+
+        Planned entries remain the authoritative recovery journal until the
+        checkpoint commits. Recovery inspects both planned and moved entries.
+        """
+        if not crop_ids:
+            return
+        allowed = {
+            "moved": ("planned", "moved"),
+            "restored": ("planned", "moved", "restored"),
+            "purged": ("committed", "purged"),
+        }.get(state)
+        if allowed is None:
+            raise ValueError("Estado de checkpoint de retencion invalido.")
+        placeholders = ",".join("?" for _ in allowed)
+        updated_at = utc_now()
+        with self.connection(immediate=True) as db:
+            cursor = db.executemany(
+                "update evidence_retention_items set state=?,updated_at=? "
+                f"where run_id=? and face_crop_id=? and state in ({placeholders})",
+                [(state, updated_at, run_id, int(crop_id), *allowed) for crop_id in crop_ids],
+            )
+            if cursor.rowcount != len(crop_ids):
+                raise RuntimeError("El diario de retencion cambio durante el checkpoint.")
+
+    def _restore_retention_run_files(self, run_id: str) -> list[str]:
+        """Recover even a move interrupted BEFORE its batch was checkpointed.
+
+        Never overwrite a source recreated by another process, and never
+        report recovery when both copies are missing or the paths are unsafe.
+        """
+        faces_root = self.faces_dir.resolve()
+        trash_root = (self.data_dir / "retention-trash").resolve()
+        errors: list[str] = []
+        for items in self._retention_item_batches(run_id, ("planned", "moved")):
+            restored_ids = []
+            for item in items:
+                try:
+                    source = Path(str(item["source_path"])).resolve()
+                    quarantine = Path(str(item["quarantine_path"])).resolve()
+                    source.relative_to(faces_root)
+                    quarantine.relative_to(trash_root)
+                    if quarantine.exists() and not quarantine.is_file():
+                        raise RuntimeError("La ruta de cuarentena no es un archivo.")
+                    source_exists, quarantine_exists = source.is_file(), quarantine.is_file()
+                    if source_exists and quarantine_exists:
+                        raise RuntimeError("Existen ambas copias; no se sobrescribe ninguna.")
+                    if quarantine_exists:
+                        if source.exists():
+                            raise RuntimeError("El origen fue reemplazado; no se sobrescribe.")
+                        self._move_with_retry(quarantine, source)
+                    elif not source_exists:
+                        raise RuntimeError("No existe ninguna copia del recorte a recuperar.")
+                    restored_ids.append(int(item["face_crop_id"]))
+                except Exception as exc:
+                    errors.append(f"{item['face_crop_id']}: {exc}")
+            try:
+                self._checkpoint_retention_items(run_id, restored_ids, "restored")
+            except Exception as exc:
+                errors.append(f"checkpoint de restauracion: {exc}")
+        return errors
 
     def prune_redundant_evidence(
         self,
@@ -5495,6 +6282,10 @@ class LocalStore:
         }
         self._write_manifest(manifest_path, manifest)
         moved: list[tuple[int, Path, Path]] = []
+        checkpoint_ids: list[int] = []
+        checkpoint_transactions = 0
+        checkpoint_batch_size = max(1, int(RETENTION_CHECKPOINT_BATCH_SIZE))
+        movement_started = time.perf_counter()
         database_committed = False
         try:
             with self.connection() as db:
@@ -5510,15 +6301,17 @@ class LocalStore:
                 destination = (quarantine_root / str(row["relative_path"])).resolve()
                 self._move_with_retry(source, destination)
                 moved.append((int(row["id"]), source, destination))
-                with self.connection() as db:
-                    db.execute(
-                        """
-                        update evidence_retention_items
-                        set state='moved',updated_at=? where run_id=? and face_crop_id=?
-                        """,
-                        (utc_now(), run_id, int(row["id"])),
-                    )
+                checkpoint_ids.append(int(row["id"]))
+                if len(checkpoint_ids) >= checkpoint_batch_size:
+                    self._checkpoint_retention_items(run_id, checkpoint_ids, "moved")
+                    checkpoint_transactions += 1
+                    checkpoint_ids = []
+            if checkpoint_ids:
+                self._checkpoint_retention_items(run_id, checkpoint_ids, "moved")
+                checkpoint_transactions += 1
+            movement_seconds = time.perf_counter() - movement_started
 
+            validation_started = time.perf_counter()
             with self.connection(immediate=True) as db:
                 protected_paths = self._protected_crop_paths(db)
                 for crop_id, source, destination in moved:
@@ -5564,6 +6357,10 @@ class LocalStore:
                     "manifest_path": str(manifest_path),
                     "quarantine_path": str(quarantine_root),
                     "purge_after": purge_after,
+                    "checkpoint_batch_size": checkpoint_batch_size,
+                    "movement_checkpoint_transactions": checkpoint_transactions,
+                    "movement_seconds": round(movement_seconds, 3),
+                    "validation_seconds": round(time.perf_counter() - validation_started, 3),
                 }
                 db.execute(
                     """
@@ -5621,82 +6418,41 @@ class LocalStore:
                         (str(exc), run_id),
                     )
                 raise
-            rollback_errors: list[str] = []
-            for crop_id, source, destination in reversed(moved):
-                try:
-                    if destination.is_file() and not source.exists():
-                        self._move_with_retry(destination, source)
-                    with self.connection() as db:
-                        db.execute(
-                            """
-                            update evidence_retention_items
-                            set state='restored',updated_at=?
-                            where run_id=? and face_crop_id=?
-                            """,
-                            (utc_now(), run_id, crop_id),
-                        )
-                except Exception as rollback_exc:
-                    rollback_errors.append(f"{crop_id}: {rollback_exc}")
+            # The durable plan also covers a move that succeeded but whose
+            # caller raised before appending to `moved` or flushing the batch.
+            rollback_errors = self._restore_retention_run_files(run_id)
             error_text = str(exc)
             if rollback_errors:
                 error_text += " | rollback: " + "; ".join(rollback_errors)
+            rollback_status = "recovery_failed" if rollback_errors else "rolled_back"
             with self.connection() as db:
                 db.execute(
                     """
                     update evidence_retention_runs
-                    set status='rolled_back',error=?,completed_at=?
+                    set status=?,error=?,completed_at=?
                     where run_id=?
                     """,
-                    (error_text, utc_now(), run_id),
+                    (rollback_status, error_text, utc_now(), run_id),
                 )
-            manifest["status"] = "rolled_back"
+            manifest["status"] = rollback_status
             manifest["error"] = error_text
             self._write_manifest(manifest_path, manifest)
             raise
 
     def _recover_incomplete_retention_runs(self) -> None:
-        with self.connection() as db:
+        with self.read_connection() as db:
             runs = [
                 str(row["run_id"])
                 for row in db.execute(
                     """
                     select run_id from evidence_retention_runs
-                    where status in ('staging','moving')
+                    where status in ('staging','moving','recovery_failed')
                     order by created_at
                     """
                 )
             ]
         for run_id in runs:
-            errors: list[str] = []
-            with self.connection() as db:
-                items = [
-                    dict(row)
-                    for row in db.execute(
-                        """
-                        select * from evidence_retention_items
-                        where run_id=? and state='moved'
-                        order by face_crop_id desc
-                        """,
-                        (run_id,),
-                    )
-                ]
-            for item in items:
-                source = Path(str(item["source_path"])).resolve()
-                quarantine = Path(str(item["quarantine_path"])).resolve()
-                try:
-                    if quarantine.is_file() and not source.exists():
-                        self._move_with_retry(quarantine, source)
-                    with self.connection() as db:
-                        db.execute(
-                            """
-                            update evidence_retention_items
-                            set state='restored',updated_at=?
-                            where run_id=? and face_crop_id=?
-                            """,
-                            (utc_now(), run_id, int(item["face_crop_id"])),
-                        )
-                except Exception as exc:
-                    errors.append(f"{item['face_crop_id']}: {exc}")
+            errors = self._restore_retention_run_files(run_id)
             with self.connection() as db:
                 db.execute(
                     """
@@ -5717,28 +6473,27 @@ class LocalStore:
         *,
         run_at: datetime | None = None,
     ) -> dict:
+        started = time.perf_counter()
         local_now = run_at or datetime.now().astimezone()
         if local_now.tzinfo is None:
             local_now = local_now.astimezone()
         trash_root = (self.data_dir / "retention-trash").resolve()
-        with self.connection() as db:
-            rows = [
+        # Filter dates at the run level before loading file entries. Future
+        # quarantines can contain hundreds of thousands of entries, but none
+        # of them needs to be read or visited by today's purge.
+        with self.read_connection() as db:
+            runs = [
                 dict(row)
                 for row in db.execute(
                     """
-                    select item.run_id,item.face_crop_id,item.quarantine_path,
-                           item.file_bytes,run.purge_after
-                    from evidence_retention_items item
-                    join evidence_retention_runs run on run.run_id=item.run_id
-                    where run.status='committed'
-                      and item.state='committed'
-                      and run.purge_after<>''
-                    order by item.run_id,item.face_crop_id
+                    select run_id,purge_after from evidence_retention_runs
+                    where status='committed' and purge_after<>''
+                    order by run_id
                     """
                 )
             ]
-        items = []
-        for row in rows:
+        eligible_runs = []
+        for row in runs:
             try:
                 purge_after = datetime.fromisoformat(
                     str(row["purge_after"])
@@ -5748,39 +6503,41 @@ class LocalStore:
             except ValueError:
                 continue
             if purge_after <= local_now:
-                items.append(row)
+                eligible_runs.append(str(row["run_id"]))
         purged = 0
         purged_bytes = 0
+        checkpoint_transactions = 0
         errors: list[str] = []
-        for item in items:
-            path = Path(str(item["quarantine_path"])).resolve()
-            try:
-                path.relative_to(trash_root)
-                if path.is_file():
-                    path.unlink()
-                with self.connection() as db:
-                    db.execute(
-                        """
-                        update evidence_retention_items
-                        set state='purged',updated_at=?
-                        where run_id=? and face_crop_id=?
-                        """,
-                        (
-                            utc_now(),
-                            str(item["run_id"]),
-                            int(item["face_crop_id"]),
-                        ),
-                    )
-                purged += 1
-                purged_bytes += int(item["file_bytes"] or 0)
-            except Exception as exc:
-                errors.append(
-                    f"{item['run_id']}:{item['face_crop_id']}: {exc}"
-                )
+        for run_id in eligible_runs:
+            for items in self._retention_item_batches(run_id, ("committed",)):
+                purged_ids = []
+                for item in items:
+                    try:
+                        path = Path(str(item["quarantine_path"])).resolve()
+                        path.relative_to(trash_root)
+                        if path.exists() and not path.is_file():
+                            raise RuntimeError("La ruta de cuarentena no es un archivo.")
+                        if path.is_file():
+                            path.unlink()
+                        # Missing files are an idempotent retry after a crash
+                        # between unlink and checkpoint, not a deletion error.
+                        purged_ids.append(int(item["face_crop_id"]))
+                        purged += 1
+                        purged_bytes += int(item["file_bytes"] or 0)
+                    except Exception as exc:
+                        errors.append(f"{run_id}:{item['face_crop_id']}: {exc}")
+                if purged_ids:
+                    # If this fails, propagate the failure. The next invocation
+                    # safely revisits committed entries whose files are gone.
+                    self._checkpoint_retention_items(run_id, purged_ids, "purged")
+                    checkpoint_transactions += 1
         return {
             "purged": purged,
             "bytes": purged_bytes,
             "errors": errors,
+            "checkpoint_batch_size": max(1, int(RETENTION_CHECKPOINT_BATCH_SIZE)),
+            "checkpoint_transactions": checkpoint_transactions,
+            "elapsed_seconds": round(time.perf_counter() - started, 3),
         }
 
     def backfill_face_crops(self) -> dict[str, int]:
@@ -5944,6 +6701,45 @@ class LocalStore:
                 raise
             raise ValueError("Cursor de recortes no valido.") from exc
 
+    def _attendance_photo_history(
+        self, db: sqlite3.Connection, subject: sqlite3.Row, kind: str, days: list[dict],
+    ) -> dict:
+        if kind == "unknown" and subject["status"] in {"ignored", "quarantined", "archived", "merged"}:
+            days = []
+        faces_root = self.faces_dir.resolve()
+        photos = []
+        identities = [(kind, subject["subject_key"])]
+        if kind == "known":
+            identities.extend(("unknown", row[0]) for row in db.execute(
+                "select subject_id from unknown_subjects where linked_person_key=? "
+                "and status='linked' and coalesce(merged_into,'')='' order by subject_id",
+                (subject["subject_key"],),
+            ))
+        for day in days:
+            best = next((photo for photo in (
+                self._best_attendance_photo(db, faces_root, source_kind, key, day["date"])
+                for source_kind, key in identities
+            ) if photo is not None), None)
+            day["crops"] = int(best is not None)
+            if best is not None:
+                photos.append({"id": best["id"], "seen_at": best["seen_at"], "date": day["date"], "camera": best["camera"]})
+        return {
+            "subject": dict(subject),
+            "summary": {
+                "attendance_days": len(days),
+                "detections": sum(int(day["detections"] or 0) for day in days),
+                "sessions": sum(int(day["sessions"] or 0) for day in days),
+                "first_seen_at": days[-1]["first_seen_at"] if days else "",
+                "last_seen_at": days[0]["last_seen_at"] if days else "",
+                "crops": len(photos),
+            },
+            "days": days,
+            "crops": photos,
+            "total_crops": len(photos),
+            "next_cursor": None,
+            "evidence_policy": {"daily_limit": 1, "one_photo_per_day": True},
+        }
+
     def detection_detail(
         self,
         kind: str,
@@ -5951,26 +6747,22 @@ class LocalStore:
         selected_date: str | None = None,
         *,
         selected_month: str | None = None,
+        selected_months: int = 1,
         cursor: str | None = None,
         limit: int = 36,
         include_all_crops: bool = False,
+        attendance_only: bool = False,
     ) -> dict:
         if kind not in {"known", "unknown"}:
             raise ValueError("Tipo de deteccion no valido.")
         if selected_date and selected_month:
             raise ValueError("Selecciona una fecha o un mes, no ambos.")
+        if selected_months not in (1, 6) or (selected_months != 1 and not selected_month):
+            raise ValueError("Selecciona un mes para consultar el periodo de asistencia.")
         if selected_month:
-            try:
-                range_start = datetime.strptime(selected_month, "%Y-%m").date().replace(day=1)
-            except ValueError as exc:
-                raise ValueError("Mes no valido.") from exc
-            range_end = (
-                range_start.replace(year=range_start.year + 1, month=1)
-                if range_start.month == 12
-                else range_start.replace(month=range_start.month + 1)
-            )
-            scope = "month"
-            scope_value = selected_month
+            range_start, range_end = attendance_month_bounds(selected_month, selected_months)
+            scope = "period" if selected_months == 6 else "month"
+            scope_value = f"{selected_month}:{selected_months}" if selected_months == 6 else selected_month
         else:
             selected_date = selected_date or datetime.now(
                 BUSINESS_TIME_ZONE
@@ -5982,13 +6774,21 @@ class LocalStore:
             range_end = range_start + timedelta(days=1)
             scope = "day"
             scope_value = selected_date
+        detail_scope = {"scope": scope, "value": scope_value}
+        if scope == "day":
+            detail_scope["date"] = scope_value
+        else:
+            detail_scope.update(
+                month=selected_month, months=selected_months, start_date=range_start.isoformat(),
+                end_date=(range_end - timedelta(days=1)).isoformat(),
+            )
         safe_limit = max(1, min(int(limit), 100))
         full_unknown_catalog = bool(include_all_crops and kind == "unknown")
         selected_crop_filter = (
             "" if full_unknown_catalog else "and evidence_selected=1"
         )
-        range_params = (subject_key, kind, range_start.isoformat(), range_end.isoformat())
-        with self.connection() as db:
+        with self.read_connection() as db:
+            db.execute("begin")
             if kind == "known":
                 subject = db.execute(
                     "select person_key as subject_key,name,person_type,group_name,team_name from people where person_key=?",
@@ -6013,6 +6813,39 @@ class LocalStore:
                 ).fetchone()
             if not subject:
                 raise LookupError(subject_key)
+            identity_filter = "subject_key=? and subject_kind=?"
+            identity_params = (subject_key, kind)
+            if kind == "known":
+                identity_filter = """(
+                    (subject_kind='known' and subject_key=?) or
+                    (subject_kind='unknown' and subject_key in (
+                        select subject_id from unknown_subjects
+                        where linked_person_key=? and status='linked'
+                          and coalesce(merged_into,'')=''
+                    ))
+                )"""
+                identity_params = (subject_key, subject_key)
+            range_params = (*identity_params, range_start.isoformat(), range_end.isoformat())
+            presence_days = [
+                dict(row)
+                for row in db.execute(
+                    f"""
+                    select presence_date as date,
+                           coalesce(sum(detection_count),0) as detections,
+                           count(distinct session_id) as sessions,
+                           min(first_seen_at) as first_seen_at,
+                           max(last_seen_at) as last_seen_at
+                    from daily_presence
+                    where {identity_filter}
+                      and presence_date>=? and presence_date<?
+                    group by presence_date
+                    order by presence_date desc
+                    """,
+                    range_params,
+                )
+            ]
+            if attendance_only:
+                return {**detail_scope, **self._attendance_photo_history(db, subject, kind, presence_days)}
             crop_cursor = (
                 self._decode_crop_cursor(
                     cursor,
@@ -6024,7 +6857,6 @@ class LocalStore:
                 if cursor
                 else None
             )
-            range_params = (subject_key, kind, range_start.isoformat(), range_end.isoformat())
             if crop_cursor:
                 snapshot_max_id = crop_cursor[2]
             else:
@@ -6033,7 +6865,7 @@ class LocalStore:
                         f"""
                         select coalesce(max(id),0)
                         from face_crops
-                        where subject_key=? and subject_kind=?
+                        where {identity_filter}
                           and seen_at>=? and seen_at<?
                           {selected_crop_filter}
                         """,
@@ -6042,33 +6874,17 @@ class LocalStore:
                     or 0
                 )
             crop_range_params = (*range_params, snapshot_max_id)
-            presence_days = [
-                dict(row)
-                for row in db.execute(
-                    """
-                    select presence_date as date,
-                           coalesce(sum(detection_count),0) as detections,
-                           count(*) as sessions,
-                           min(first_seen_at) as first_seen_at,
-                           max(last_seen_at) as last_seen_at
-                    from daily_presence
-                    where subject_key=? and subject_kind=?
-                      and presence_date>=? and presence_date<?
-                    group by presence_date
-                    order by presence_date desc
-                    """,
-                    range_params,
-                )
-            ]
             stats_days = [
                 dict(row)
                 for row in db.execute(
-                    """
-                    select evidence_date as date,detection_count as detections,
-                           first_seen_at,last_seen_at,retained_count
+                    f"""
+                    select evidence_date as date,sum(detection_count) as detections,
+                           min(first_seen_at) as first_seen_at,max(last_seen_at) as last_seen_at,
+                           sum(retained_count) as retained_count
                     from daily_detection_stats
-                    where subject_key=? and subject_kind=?
+                    where {identity_filter}
                       and evidence_date>=? and evidence_date<?
+                    group by evidence_date
                     order by evidence_date desc
                     """,
                     range_params,
@@ -6083,7 +6899,7 @@ class LocalStore:
                            min(seen_at) as first_seen_at,
                            max(seen_at) as last_seen_at
                     from face_crops
-                    where subject_key=? and subject_kind=?
+                    where {identity_filter}
                       and seen_at>=? and seen_at<?
                       and id<=?
                       {selected_crop_filter}
@@ -6094,7 +6910,7 @@ class LocalStore:
                 )
             ]
             page_where = f"""
-                subject_key=? and subject_kind=?
+                {identity_filter}
                 and seen_at>=? and seen_at<?
                 and id<=?
                 {selected_crop_filter}
@@ -6198,9 +7014,8 @@ class LocalStore:
         total_crops = sum(int(row["crops"] or 0) for row in crop_days)
         first_seen_values = [row["first_seen_at"] for row in days if row["first_seen_at"]]
         last_seen_values = [row["last_seen_at"] for row in days if row["last_seen_at"]]
-        result = {
-            "scope": scope,
-            "value": scope_value,
+        return {
+            **detail_scope,
             "subject": dict(subject),
             "summary": {
                 "detections": sum(int(row["detections"] or 0) for row in days),
@@ -6222,12 +7037,6 @@ class LocalStore:
                 "full_catalog": full_unknown_catalog,
             },
         }
-        if scope == "day":
-            result["date"] = scope_value
-        else:
-            result["month"] = scope_value
-        return result
-
     def reject_unknown_crop(
         self,
         crop_id: int,
@@ -6885,6 +7694,165 @@ class LocalStore:
             )]
 
     @staticmethod
+    def _match_schedule_clock_minute(value: str, *, allow_end: bool = False) -> int:
+        normalized = str(value or "").strip()
+        if allow_end and normalized == "24:00":
+            return MATCH_SCHEDULE_DAY_END_MINUTE
+        try:
+            parsed = datetime_time.fromisoformat(normalized)
+        except ValueError as exc:
+            raise ValueError(f"Hora de plantilla no valida: {normalized}.") from exc
+        return parsed.hour * 60 + parsed.minute
+
+    @staticmethod
+    def _match_schedule_clock_text(minutes: int) -> str:
+        normalized = int(minutes)
+        if normalized == MATCH_SCHEDULE_DAY_END_MINUTE:
+            return "24:00"
+        return f"{normalized // 60:02d}:{normalized % 60:02d}"
+
+    @classmethod
+    def _default_match_schedule_template(cls) -> list[dict]:
+        items: list[dict] = []
+        for weekday, slots in MATCH_WEEKLY_SCHEDULE.items():
+            for index, (starts_at, duration, label) in enumerate(slots, start=1):
+                start_minute = cls._match_schedule_clock_minute(starts_at)
+                items.append({
+                    "id": -((weekday + 1) * 1_000 + index),
+                    "weekday": weekday,
+                    "starts_at": starts_at,
+                    "ends_at": cls._match_schedule_clock_text(
+                        start_minute + int(duration)
+                    ),
+                    "duration_minutes": int(duration),
+                    "category": "registered",
+                    "label": label,
+                })
+        return items
+
+    @classmethod
+    def _normalized_match_schedule_template_item(cls, item: dict) -> dict:
+        try:
+            weekday = int(item.get("weekday"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Cada horario necesita un día de la semana.") from exc
+        if weekday < 0 or weekday > 6:
+            raise ValueError("El día de la semana debe estar entre lunes y domingo.")
+
+        starts_at = str(item.get("starts_at") or "").strip()
+        start_minute = cls._match_schedule_clock_minute(starts_at)
+        duration = int(item.get("duration_minutes") or MATCH_WINDOW_MINUTES)
+        if start_minute < MATCH_SCHEDULE_DAY_START_MINUTE:
+            raise ValueError("Los horarios no pueden iniciar antes de las 08:00.")
+        if duration < 30 or duration > 180:
+            raise ValueError("Cada bloque debe durar entre 30 y 180 minutos.")
+        if start_minute + duration > MATCH_SCHEDULE_DAY_END_MINUTE:
+            raise ValueError("Los horarios no pueden terminar después de las 24:00.")
+
+        category = str(item.get("category") or "registered").strip().lower()
+        if category not in MATCH_SCHEDULE_CATEGORIES:
+            raise ValueError("La categoría debe ser academia o partido registrado.")
+        label = " ".join(str(item.get("label") or "").split())[:120]
+        if not label:
+            label = "Academia" if category == "academy" else "Partido registrado"
+        return {
+            "weekday": weekday,
+            "starts_at": cls._match_schedule_clock_text(start_minute),
+            "ends_at": cls._match_schedule_clock_text(start_minute + duration),
+            "duration_minutes": duration,
+            "category": category,
+            "label": label,
+        }
+
+    @classmethod
+    def _validate_match_schedule_template(cls, items: list[dict]) -> list[dict]:
+        normalized = [
+            cls._normalized_match_schedule_template_item(item)
+            for item in items
+        ]
+        normalized.sort(key=lambda item: (item["weekday"], item["starts_at"]))
+        previous_by_day: dict[int, dict] = {}
+        for item in normalized:
+            previous = previous_by_day.get(item["weekday"])
+            start_minute = cls._match_schedule_clock_minute(item["starts_at"])
+            if previous:
+                previous_end = cls._match_schedule_clock_minute(
+                    previous["ends_at"],
+                    allow_end=True,
+                )
+                if start_minute < previous_end:
+                    raise ValueError(
+                        "La plantilla contiene horarios traslapados en el mismo día."
+                    )
+            previous_by_day[item["weekday"]] = item
+        return normalized
+
+    @classmethod
+    def _match_schedule_template_map(
+        cls,
+        db: sqlite3.Connection,
+    ) -> tuple[dict[int, list[dict]], bool]:
+        rows = [
+            dict(row)
+            for row in db.execute(
+                """
+                select id,weekday,starts_at,duration_minutes,category,label
+                from match_schedule_template
+                order by weekday,starts_at,id
+                """
+            )
+        ]
+        customized = bool(rows)
+        source = rows if rows else cls._default_match_schedule_template()
+        grouped: dict[int, list[dict]] = {weekday: [] for weekday in range(7)}
+        for raw in source:
+            item = dict(raw)
+            start_minute = cls._match_schedule_clock_minute(item["starts_at"])
+            duration = int(item["duration_minutes"])
+            item["ends_at"] = cls._match_schedule_clock_text(
+                start_minute + duration
+            )
+            grouped[int(item["weekday"])].append(item)
+        return grouped, customized
+
+    def match_schedule_template(self) -> dict:
+        with self.read_connection() as db:
+            grouped, customized = self._match_schedule_template_map(db)
+        return {
+            "items": [item for weekday in range(7) for item in grouped[weekday]],
+            "customized": customized,
+            "day_start": "08:00",
+            "day_end": "24:00",
+        }
+
+    def replace_match_schedule_template(self, items: list[dict]) -> dict:
+        if not isinstance(items, list) or not items:
+            raise ValueError("La plantilla necesita al menos un horario.")
+        normalized = self._validate_match_schedule_template(items)
+        now = utc_now()
+        with self.connection(immediate=True) as db:
+            db.execute("delete from match_schedule_template")
+            for item in normalized:
+                db.execute(
+                    """
+                    insert into match_schedule_template(
+                        weekday,starts_at,duration_minutes,category,label,
+                        created_at,updated_at
+                    ) values (?,?,?,?,?,?,?)
+                    """,
+                    (
+                        item["weekday"],
+                        item["starts_at"],
+                        item["duration_minutes"],
+                        item["category"],
+                        item["label"],
+                        now,
+                        now,
+                    ),
+                )
+        return self.match_schedule_template()
+
+    @staticmethod
     def _normalized_scheduled_match(
         item: dict,
         *,
@@ -6951,6 +7919,10 @@ class LocalStore:
                 "La tolerancia no puede superar 20 minutos."
             )
 
+        category = str(item.get("category") or "registered").strip().lower()
+        if category not in MATCH_SCHEDULE_CATEGORIES:
+            raise ValueError("La categoría debe ser academia o partido registrado.")
+
         ends_at = starts_at + timedelta(minutes=duration)
         return {
             "match_date": match_date,
@@ -6958,6 +7930,7 @@ class LocalStore:
             "ends_at": ends_at.isoformat(),
             "expected_duration_minutes": duration,
             "tolerance_minutes": tolerance,
+            "category": category,
             "tournament": str(
                 item.get("tournament") or ""
             ).strip()[:120],
@@ -6973,16 +7946,42 @@ class LocalStore:
             ).strip()[:120],
         }
 
-    @staticmethod
-    def _recurring_match_schedule(parsed_date) -> list[dict]:
-        day_slots = MATCH_WEEKLY_SCHEDULE.get(parsed_date.weekday(), ())
+    @classmethod
+    def _recurring_match_schedule(
+        cls,
+        parsed_date,
+        template_slots: dict[int, list[dict]] | None = None,
+    ) -> list[dict]:
+        if template_slots is None:
+            default_items = cls._default_match_schedule_template()
+            template_slots = {weekday: [] for weekday in range(7)}
+            for item in default_items:
+                template_slots[int(item["weekday"])].append(item)
+        weekly_slots = template_slots.get(parsed_date.weekday(), [])
+        course_slots = [
+            {
+                "starts_at": starts_at,
+                "duration_minutes": duration,
+                "label": label,
+                "category": "academy",
+            }
+            for starts_at, duration, label in MATCH_SUMMER_COURSE_SLOTS
+        ] if (
+            parsed_date.weekday() < 5
+            and parsed_date.month in MATCH_SUMMER_COURSE_MONTHS
+        ) else []
+        day_slots = [*course_slots, *weekly_slots]
         date_text = parsed_date.isoformat()
         date_number = int(parsed_date.strftime("%Y%m%d"))
         items = []
-        for index, (start_text, duration, tournament) in enumerate(
+        for index, slot in enumerate(
             day_slots,
             start=1,
         ):
+            start_text = str(slot["starts_at"])
+            duration = int(slot["duration_minutes"])
+            tournament = str(slot.get("label") or "")
+            category = str(slot.get("category") or "registered")
             starts_at = datetime.combine(
                 parsed_date,
                 datetime_time.fromisoformat(start_text),
@@ -6996,6 +7995,7 @@ class LocalStore:
                 "ends_at": ends_at.isoformat(),
                 "expected_duration_minutes": int(duration),
                 "tolerance_minutes": MATCH_SCHEDULE_TOLERANCE_MINUTES,
+                "category": category,
                 "tournament": tournament,
                 "home_team": "",
                 "away_team": "",
@@ -7011,11 +8011,15 @@ class LocalStore:
         cls,
         parsed_date,
         explicit_items: list[dict],
+        template_slots: dict[int, list[dict]] | None = None,
     ) -> list[dict]:
         by_start = {
             datetime.fromisoformat(item["starts_at"]).strftime("%H:%M"):
                 item
-            for item in cls._recurring_match_schedule(parsed_date)
+            for item in cls._recurring_match_schedule(
+                parsed_date,
+                template_slots,
+            )
         }
         for raw_item in explicit_items:
             item = dict(raw_item)
@@ -7059,9 +8063,9 @@ class LocalStore:
                     insert into match_schedule
                         (match_date,starts_at,ends_at,
                          expected_duration_minutes,tolerance_minutes,
-                         tournament,home_team,away_team,referee,source,
+                         category,tournament,home_team,away_team,referee,source,
                          created_at,updated_at)
-                    values (?,?,?,?,?,?,?,?,?,?,?,?)
+                    values (?,?,?,?,?,?,?,?,?,?,?,?,?)
                     on conflict(
                         match_date,starts_at,home_team,away_team
                     ) do update set
@@ -7069,6 +8073,7 @@ class LocalStore:
                         expected_duration_minutes=
                             excluded.expected_duration_minutes,
                         tolerance_minutes=excluded.tolerance_minutes,
+                        category=excluded.category,
                         tournament=excluded.tournament,
                         referee=excluded.referee,
                         source=excluded.source,
@@ -7080,6 +8085,7 @@ class LocalStore:
                         item["ends_at"],
                         item["expected_duration_minutes"],
                         item["tolerance_minutes"],
+                        item["category"],
                         item["tournament"],
                         item["home_team"],
                         item["away_team"],
@@ -7123,7 +8129,7 @@ class LocalStore:
             raise ValueError(
                 "Consulta como maximo 63 dias de calendario."
             )
-        with self.connection() as db:
+        with self.read_connection() as db:
             window_rows = [
                 dict(row)
                 for row in db.execute(
@@ -7136,6 +8142,18 @@ class LocalStore:
                     (start.isoformat(), end.isoformat()),
                 )
             ]
+            explicit_rows = [
+                dict(row)
+                for row in db.execute(
+                    """
+                    select * from match_schedule
+                    where match_date>=? and match_date<=?
+                    order by match_date,starts_at,id
+                    """,
+                    (start.isoformat(), end.isoformat()),
+                )
+            ]
+            template_slots, _ = self._match_schedule_template_map(db)
         windows_by_key = {}
         for window in window_rows:
             windows_by_key[
@@ -7145,11 +8163,17 @@ class LocalStore:
                 )
             ] = window
 
+        explicit_by_date: dict[str, list[dict]] = {}
+        for item in explicit_rows:
+            explicit_by_date.setdefault(str(item["match_date"]), []).append(item)
+
         items = []
         current = start
         while current <= end:
-            for scheduled in self._match_schedule_for_date(
-                current.isoformat()
+            for scheduled in self._merge_match_schedule_for_date(
+                current,
+                explicit_by_date.get(current.isoformat(), []),
+                template_slots,
             ):
                 item = dict(scheduled)
                 window = windows_by_key.get(
@@ -7197,7 +8221,7 @@ class LocalStore:
             ).date()
         except ValueError as exc:
             raise ValueError("Fecha de calendario no valida.") from exc
-        with self.connection() as db:
+        with self.read_connection() as db:
             explicit_items = [
                 dict(row)
                 for row in db.execute(
@@ -7209,9 +8233,11 @@ class LocalStore:
                     (analysis_date,),
                 )
             ]
+            template_slots, _ = self._match_schedule_template_map(db)
         return self._merge_match_schedule_for_date(
             parsed_date,
             explicit_items,
+            template_slots,
         )
 
     def match_analysis_status(self) -> dict:
@@ -7306,7 +8332,7 @@ class LocalStore:
         }
 
     def match_window_context(self, window_id: int) -> dict | None:
-        with self.connection() as db:
+        with self.read_connection() as db:
             row = db.execute(
                 """
                 select id,analysis_date,starts_at,ends_at,window_type,
@@ -7458,6 +8484,96 @@ class LocalStore:
             )
         return {**record, "id": evidence_video_id}
 
+    @staticmethod
+    def _relink_match_evidence_windows_in_transaction(
+        db: sqlite3.Connection,
+        *,
+        analysis_date: str | None = None,
+    ) -> int:
+        """Rebuild retained-video links from stable date/time evidence.
+
+        Match windows are derived rows and receive a new integer id whenever
+        history is recalculated.  Video metadata is durable, so the relation
+        must be reconstructed from its capture interval instead of trusting
+        the old window ids stored in job JSON files.
+        """
+
+        parameters: tuple[str, ...] = ()
+        date_filter = ""
+        if analysis_date:
+            parameters = (str(analysis_date),)
+            date_filter = " and video.analysis_date=?"
+        db.execute(
+            f"""
+            delete from match_evidence_window_links
+            where evidence_video_id in (
+                select video.id
+                from match_evidence_videos video
+                where video.evidence_status='retained'
+                {date_filter}
+            )
+            """,
+            parameters,
+        )
+        db.execute(
+            f"""
+            insert or ignore into match_evidence_window_links(
+                evidence_video_id,window_id
+            )
+            select video.id,window.id
+            from match_evidence_videos video
+            join match_analysis_windows window
+              on window.analysis_date=video.analysis_date
+             and window.window_type='unscheduled'
+             and video.started_at < window.ends_at
+             and video.finished_at > window.starts_at
+            where video.evidence_status='retained'
+              and video.started_at<>''
+              and video.finished_at<>''
+              {date_filter}
+            """,
+            parameters,
+        )
+        row = db.execute(
+            f"""
+            select count(*)
+            from match_evidence_window_links link
+            join match_evidence_videos video
+              on video.id=link.evidence_video_id
+            where video.evidence_status='retained'
+              {date_filter}
+            """,
+            parameters,
+        ).fetchone()
+        return int(row[0] or 0)
+
+    def relink_match_evidence_windows(
+        self,
+        *,
+        analysis_date: str | None = None,
+    ) -> dict:
+        with self.connection(immediate=True) as db:
+            links = self._relink_match_evidence_windows_in_transaction(
+                db,
+                analysis_date=analysis_date,
+            )
+            videos = int(
+                db.execute(
+                    """
+                    select count(*) from match_evidence_videos
+                    where evidence_status='retained'
+                    """
+                    + (" and analysis_date=?" if analysis_date else ""),
+                    (str(analysis_date),) if analysis_date else (),
+                ).fetchone()[0]
+                or 0
+            )
+        return {
+            "analysis_date": str(analysis_date or ""),
+            "videos": videos,
+            "links": links,
+        }
+
     def rebuild_match_evidence_index(
         self,
         jobs: list[tuple[str | Path, dict]],
@@ -7471,13 +8587,14 @@ class LocalStore:
             db.execute("delete from match_evidence_videos")
             for record in records:
                 self._upsert_match_evidence_index_record(db, record)
+            links = self._relink_match_evidence_windows_in_transaction(db)
         return {
             "videos": len(records),
-            "links": sum(len(record["window_ids"]) for record in records),
+            "links": links,
         }
 
     def match_evidence_videos_for_window(self, window_id: int) -> list[dict]:
-        with self.connection() as db:
+        with self.read_connection() as db:
             return [
                 dict(row)
                 for row in db.execute(
@@ -7499,7 +8616,7 @@ class LocalStore:
         window_id: int,
         video_id: str,
     ) -> dict | None:
-        with self.connection() as db:
+        with self.read_connection() as db:
             row = db.execute(
                 """
                 select video.*
@@ -7980,6 +9097,7 @@ class LocalStore:
                     "window_type": "scheduled",
                     "window_status": window_status,
                     "schedule_id": schedule_id,
+                    "category": str(item.get("category") or "registered"),
                     "tournament": str(item.get("tournament") or ""),
                     "home_team": str(item.get("home_team") or ""),
                     "away_team": str(item.get("away_team") or ""),
@@ -8095,6 +9213,7 @@ class LocalStore:
                     "window_type": "unscheduled",
                     "window_status": "outside_schedule",
                     "schedule_id": None,
+                    "category": "registered",
                     "tournament": "",
                     "home_team": "",
                     "away_team": "",
@@ -8218,11 +9337,11 @@ class LocalStore:
                         (analysis_date,window_index,starts_at,ends_at,
                          duration_minutes,max_unique_people,participant_count,
                          known_count,unknown_count,participants_json,
-                         window_type,window_status,schedule_id,tournament,
+                         window_type,window_status,schedule_id,category,tournament,
                          home_team,away_team,scheduled_starts_at,
                          scheduled_ends_at,evidence_starts_at,
                          evidence_ends_at,tolerance_minutes,created_at)
-                    values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         analysis_date,
@@ -8241,6 +9360,7 @@ class LocalStore:
                         window["window_type"],
                         window["window_status"],
                         window["schedule_id"],
+                        window.get("category") or "registered",
                         window["tournament"],
                         window["home_team"],
                         window["away_team"],
@@ -8252,6 +9372,10 @@ class LocalStore:
                         now,
                     ),
                 )
+            self._relink_match_evidence_windows_in_transaction(
+                db,
+                analysis_date=analysis_date,
+            )
         return {
             "analysis_date": analysis_date,
             "match_detected": confirmed_count > 0,
@@ -8262,6 +9386,22 @@ class LocalStore:
             "max_unique_people": int(max_unique_people),
             "source_crop_count": len(events),
         }
+
+    @staticmethod
+    def _match_expected_hours(db: sqlite3.Connection) -> MatchExpectedHours:
+        row = db.execute("select state_value from runtime_state where state_key=?", (MATCH_EXPECTED_HOURS_STATE_KEY,)).fetchone()
+        if row:
+            try:
+                stored = json.loads(row["state_value"])
+                return MatchExpectedHours(stored["starts_at"], stored["ends_at"])
+            except (KeyError, TypeError, ValueError):
+                pass
+        return MatchExpectedHours()
+
+    def set_match_expected_hours(self, starts_at: str, ends_at: str) -> dict:
+        policy = MatchExpectedHours(starts_at, ends_at).as_dict()
+        self.set_runtime_state(MATCH_EXPECTED_HOURS_STATE_KEY, json.dumps(policy))
+        return policy
 
     def match_history(
         self,
@@ -8287,14 +9427,22 @@ class LocalStore:
         elif status == "scheduled":
             where = "where scheduled_count>0"
         elif status == "outside":
-            where = "where unscheduled_count>0"
+            where = """where exists (
+                select 1 from match_analysis_windows w
+                where w.analysis_date=match_analysis_days.analysis_date
+                  and w.window_type='unscheduled' and w.window_status='outside_schedule'
+                  and not in_expected_match_hours(w.starts_at)
+            )"""
         elif status == "clear":
             where = (
                 "where status='complete' and match_detected=0"
             )
         elif status == "processing":
             where = "where status<>'complete'"
-        with self.connection() as db:
+        with self.read_connection() as db:
+            db.execute("begin")
+            expected_hours = self._match_expected_hours(db)
+            db.create_function("in_expected_match_hours", 1, expected_hours.includes, deterministic=True)
             summary_row = db.execute(
                 """
                 select count(*) as total_days,
@@ -8319,6 +9467,14 @@ class LocalStore:
                        min(analysis_date) as first_date,
                        max(analysis_date) as last_date
                 from match_analysis_days
+                """
+            ).fetchone()
+            hour_counts = db.execute(
+                """
+                select count(*) as unscheduled_count,
+                       coalesce(sum(in_expected_match_hours(starts_at)),0) as expected_count
+                from match_analysis_windows
+                where window_type='unscheduled' and window_status='outside_schedule'
                 """
             ).fetchone()
             total = int(db.execute(
@@ -8352,6 +9508,9 @@ class LocalStore:
                     item = dict(row)
                     item.pop("participants_json", None)
                     item["participants"] = []
+                    if (item["window_type"] == "unscheduled" and item["window_status"] == "outside_schedule"
+                            and expected_hours.includes(item["starts_at"])):
+                        item["window_status"] = "expected_by_hours"
                     windows_by_date[item["analysis_date"]].append(item)
         for row in day_rows:
             row["windows"] = windows_by_date.get(
@@ -8376,6 +9535,8 @@ class LocalStore:
             "unscheduled_matches": int(
                 summary_row["unscheduled_matches"] or 0
             ),
+            "expected_by_hours_matches": int(hour_counts["expected_count"]),
+            "outside_matches": int(hour_counts["unscheduled_count"] - hour_counts["expected_count"]),
             "first_date": str(summary_row["first_date"] or ""),
             "last_date": str(summary_row["last_date"] or ""),
         }
@@ -8386,10 +9547,11 @@ class LocalStore:
             "total": total,
             "summary": summary,
             "analysis": self.match_analysis_status(),
+            "expected_hours": expected_hours.as_dict(),
         }
 
     def match_window_participants(self, window_id: int) -> dict | None:
-        with self.connection() as db:
+        with self.read_connection() as db:
             row = db.execute(
                 """
                 select id,analysis_date,participant_count,participants_json
@@ -8477,8 +9639,33 @@ class LocalStore:
             int(registered_revenue_min_days),
         )
         cte = """
-            with monthly_presence as (
-                select subject_key,subject_kind,
+            with resolved_presence as (
+                select presence.*,
+                       case when linked.person_key is not null
+                            then linked.person_key else presence.subject_key end as identity_key,
+                       case when linked.person_key is not null
+                            then 'known' else presence.subject_kind end as identity_kind
+                from daily_presence presence
+                left join unknown_subjects source
+                  on presence.subject_kind='unknown' and source.subject_id=presence.subject_key
+                left join people linked
+                  on linked.person_key=source.linked_person_key
+                 and source.status='linked' and coalesce(source.merged_into,'')=''
+                where presence.presence_date>=? and presence.presence_date<?
+                  and (presence.subject_kind<>'unknown' or (
+                      coalesce(source.status,'') not in ('ignored','quarantined')
+                      and coalesce(source.merged_into,'')=''
+                  ))
+            ), identity_sessions as (
+                select identity_key,identity_kind,presence_date,session_id,
+                       sum(detection_count) as detection_count,
+                       min(first_seen_at) as first_seen_at,
+                       max(last_seen_at) as last_seen_at,
+                       max(best_similarity) as best_similarity
+                from resolved_presence
+                group by identity_key,identity_kind,presence_date,session_id
+            ), monthly_presence as (
+                select identity_key as subject_key,identity_kind as subject_kind,
                        count(distinct presence_date) as attendance_days,
                        count(*) as session_count,
                        sum(detection_count) as detection_count,
@@ -8487,9 +9674,8 @@ class LocalStore:
                        min(first_seen_at) as first_seen_at,
                        max(last_seen_at) as last_seen_at,
                        max(best_similarity) as best_similarity
-                from daily_presence
-                where presence_date>=? and presence_date<?
-                group by subject_key,subject_kind
+                from identity_sessions
+                group by identity_key,identity_kind
             ),
             identity_base as (
                 select monthly_presence.*,
@@ -8586,7 +9772,8 @@ class LocalStore:
             search,
             safe_monthly_fee,
         )
-        with self.connection() as db:
+        with self.read_connection() as db:
+            db.execute("begin")
             summary_row = db.execute(
                 cte
                 + """
@@ -8659,7 +9846,10 @@ class LocalStore:
         }
 
     def dashboard(self, selected_date: str) -> dict:
-        with self.connection() as db:
+        # This view is read-only and may load while the capture/night workers
+        # are writing.  WAL gives it a consistent snapshot without taking the
+        # process-wide writer lock.
+        with self.read_connection() as db:
             presence = [dict(row) for row in db.execute(
                 """
                 select presence.*,
@@ -8734,10 +9924,58 @@ class LocalStore:
             elif item["subject_key"] in unknowns:
                 unknown = unknowns[item["subject_key"]]
                 unknown_results.append({**unknown, **item})
+
+        # Keep only opaque identity keys in the HTTP URLs.  Paths never leave
+        # the backend and are still checked against the authorized data roots
+        # immediately before FileResponse serves them.
+        image_paths: dict[tuple[str, str], str] = {}
+        for item in known_results:
+            person_key = str(item.get("person_key") or "")
+            photo_path = str(item.get("photo_path") or "")
+            presence_path = str(item.get("best_crop_path") or "")
+            if person_key and photo_path:
+                image_paths[("person", person_key)] = photo_path
+            if person_key and presence_path:
+                image_paths[("presence", person_key)] = presence_path
+        for item in unknown_results:
+            subject_id = str(item.get("subject_id") or "")
+            crop_path = str(item.get("best_crop_path") or "")
+            if subject_id and crop_path:
+                image_paths[("unknown", subject_id)] = crop_path
+
+        with self._dashboard_image_cache_lock:
+            # Refreshing an existing day should also make it the newest entry.
+            self._dashboard_image_cache.pop(selected_date, None)
+            self._dashboard_image_cache[selected_date] = image_paths
+            while len(self._dashboard_image_cache) > 4:
+                oldest_date = next(iter(self._dashboard_image_cache))
+                self._dashboard_image_cache.pop(oldest_date, None)
         return {"date": selected_date, "known": known_results, "unknown": unknown_results, "people": list(people.values()), "pending_sync": pending}
 
+    def dashboard_image_path(
+        self,
+        selected_date: str,
+        kind: str,
+        identifier: str,
+    ) -> Path | None:
+        """Resolve a daily-attendance thumbnail without querying SQLite."""
+        if kind not in {"person", "presence", "unknown"}:
+            return None
+        with self._dashboard_image_cache_lock:
+            candidate = self._dashboard_image_cache.get(selected_date, {}).get(
+                (kind, identifier)
+            )
+        if not candidate:
+            return None
+        authorized_roots = (
+            (self.faces_dir, self.references_dir)
+            if kind == "person"
+            else (self.faces_dir,)
+        )
+        return self._authorized_file_path(candidate, *authorized_roots)
+
     def image_path(self, kind: str, identifier: str) -> Path | None:
-        with self.connection() as db:
+        with self.read_connection() as db:
             if kind == "person":
                 row = db.execute("select photo_path from people where person_key=?", (identifier,)).fetchone()
             elif kind == "unknown":

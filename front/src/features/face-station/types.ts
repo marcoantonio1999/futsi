@@ -1,4 +1,4 @@
-export type TabId = "live" | "attendance" | "monthly" | "matches" | "identities";
+export type TabId = "dashboard" | "live" | "duplicates" | "matches" | "nocturno" | "beverages" | "attendance-base" | "age-review";
 export type SubjectKind = "known" | "unknown";
 export type CameraKey = "primary" | "secondary" | "tertiary";
 export type DetectionTarget =
@@ -14,6 +14,8 @@ export type DetectionTarget =
       kind: SubjectKind;
       subjectKey: string;
       month: string;
+      monthCount?: 1 | 6;
+      onePhotoPerDay?: boolean;
       includeAllCrops?: boolean;
     };
 
@@ -50,6 +52,79 @@ export interface CameraStatus {
     decoder_alive?: boolean;
     detection_resolution?: { width: number; height: number } | null;
     last_original_resolution?: { width: number; height: number } | null;
+    recording?: boolean;
+    connecting?: boolean;
+    segment_seconds?: number;
+    segment_elapsed_seconds?: number;
+    segment_progress?: number;
+    current_segment_bytes?: number;
+    current_storage_root?: string;
+    segments_completed?: number;
+    bytes_recorded?: number;
+    last_segment_at?: string;
+    live_preview_enabled?: boolean;
+    live_preview_active?: boolean;
+    live_preview_fps?: number;
+    live_preview_frames?: number;
+    live_preview_age_seconds?: number | null;
+    live_preview_error?: string;
+  };
+}
+
+export interface RecordedSegmentStatus {
+  camera_key?: string;
+  camera_label?: string;
+  filename?: string;
+  path?: string;
+  status?: "pending" | "processing" | "done" | "error" | string;
+  stage?: string;
+  progress?: number;
+  started_at?: string;
+  finished_at?: string;
+  processed_at?: string;
+  duration_seconds?: number;
+  sampled_frames?: number;
+  expected_frames?: number;
+  scout_face_frames?: number;
+  scout_faces?: number;
+  activity_windows?: number;
+  activity_seconds?: number;
+  full_fps?: number;
+  full_fps_frames?: number;
+  full_fps_expected_frames?: number;
+  activity_throughput_fps?: number;
+  activity_scan_seconds?: number;
+  face_frames?: number;
+  faces?: number;
+  crops_enqueued?: number;
+  throughput_fps?: number;
+  elapsed_seconds?: number;
+  source_width?: number;
+  source_height?: number;
+  file_bytes?: number;
+  original_deleted?: boolean;
+  last_error?: string;
+}
+
+export interface RecordedPipelineStatus {
+  enabled: boolean;
+  state: string;
+  storage_dir?: string;
+  segment_minutes?: number;
+  sample_fps?: number;
+  processing_width?: number;
+  original_retention_hours?: number;
+  recovered_jobs?: number;
+  last_error?: string;
+  current?: RecordedSegmentStatus;
+  queue?: {
+    pending?: number;
+    processing?: number;
+    done?: number;
+    error?: number;
+    total?: number;
+    pending_bytes?: number;
+    recent?: RecordedSegmentStatus[];
   };
 }
 
@@ -150,6 +225,7 @@ export interface StationStatus {
     night_batch_start_time: string;
     detection_paused: boolean;
   };
+  recorded_pipeline?: RecordedPipelineStatus;
   crop_queue?: CropQueueSummary & {
     today?: CropQueueSummary;
     unassigned?: UnassignedCropSummary;
@@ -263,6 +339,8 @@ export interface CropQueueResponse {
   offset: number;
   limit: number;
   summary: CropQueueSummary;
+  time_filter?: { from: string | null; to: string | null };
+  camera_key?: CameraKey;
 }
 
 export interface KnownAttendance {
@@ -277,6 +355,9 @@ export interface KnownAttendance {
   last_seen_at: string;
   detection_count: number;
   synced?: number;
+  best_crop_id?: number | null;
+  reference_version?: string;
+  updated_at?: string;
 }
 
 export interface UnknownAttendance {
@@ -358,6 +439,28 @@ export interface MonthlyResponse {
   };
 }
 
+export interface AttendanceBaseRow {
+  subject_key: string;
+  name: string;
+  status: string;
+  attendance_days: number;
+  first_date: string;
+  last_date: string;
+  detection_count?: number;
+}
+
+export interface AttendanceBaseResponse {
+  month: string;
+  months: 1 | 6;
+  start_date: string;
+  end_date: string;
+  items: AttendanceBaseRow[];
+  total: number;
+  offset: number;
+  limit: number;
+  summary: { people: number; attendance_days: number };
+}
+
 export interface MatchParticipant {
   kind: "known" | "unknown";
   key: string;
@@ -370,6 +473,18 @@ export interface MatchParticipant {
   best_crop_seen_at: string;
   best_quality?: number;
   camera?: string;
+}
+
+export interface MatchVideoEvidence {
+  video_id: string;
+  camera_key: string;
+  camera_label: string;
+  started_at: string;
+  finished_at: string;
+  duration_seconds: number;
+  file_bytes: number;
+  retained_until: string;
+  fallback_original: boolean;
 }
 
 export interface MatchWindow {
@@ -390,8 +505,11 @@ export interface MatchWindow {
     | "scheduled_with_evidence"
     | "scheduled_insufficient_evidence"
     | "scheduled_no_evidence"
+    | "expected_by_hours"
     | "outside_schedule";
   schedule_id?: number | null;
+  category?: "academy" | "registered";
+  within_academy_training?: boolean;
   tournament?: string;
   home_team?: string;
   away_team?: string;
@@ -400,9 +518,7 @@ export interface MatchWindow {
   evidence_starts_at?: string;
   evidence_ends_at?: string;
   tolerance_minutes?: number;
-  fee_band?: "day" | "evening" | "";
   fee_amount?: number;
-  billing_anchor_at?: string;
 }
 
 export interface MatchAnalysisDay {
@@ -433,6 +549,8 @@ export interface MatchAnalysisSummary {
   scheduled_confirmed: number;
   scheduled_unconfirmed: number;
   unscheduled_matches: number;
+  expected_by_hours_matches?: number;
+  outside_matches?: number;
   first_date: string;
   last_date: string;
 }
@@ -452,6 +570,12 @@ export interface MatchAnalysisStatus {
   analysis_version?: string;
 }
 
+export interface MatchExpectedHours {
+  starts_at: string;
+  ends_at: string;
+  time_zone: string;
+}
+
 export interface MatchAnalysisResponse {
   items: MatchAnalysisDay[];
   total: number;
@@ -459,6 +583,7 @@ export interface MatchAnalysisResponse {
   limit: number;
   summary: MatchAnalysisSummary;
   analysis: MatchAnalysisStatus;
+  expected_hours?: MatchExpectedHours;
   revenue_policy?: {
     match_fee_amount: number;
     match_day_fee_amount?: number;
@@ -482,6 +607,7 @@ export interface MatchScheduleItem {
   ends_at: string;
   expected_duration_minutes: number;
   tolerance_minutes: number;
+  category?: "academy" | "registered";
   tournament?: string;
   home_team?: string;
   away_team?: string;
@@ -503,6 +629,27 @@ export interface MatchScheduleResponse {
   end_date: string;
 }
 
+export interface MatchScheduleTemplateItem {
+  id?: number;
+  weekday: number;
+  starts_at: string;
+  ends_at?: string;
+  duration_minutes: number;
+  category: "academy" | "registered";
+  label: string;
+}
+
+export interface MatchScheduleTemplateResponse {
+  items: MatchScheduleTemplateItem[];
+  customized: boolean;
+  day_start: string;
+  day_end: string;
+  site_id?: number | null;
+  site_name?: string;
+  sync_pending?: boolean;
+  sync_error?: string;
+}
+
 export type IdentityStatus = "all" | "ready" | "missing" | "duplicates" | "unknown";
 
 export interface IdentityRow {
@@ -513,6 +660,15 @@ export interface IdentityRow {
   team_name?: string;
   reference_ready: boolean | number;
   registration_count: number;
+}
+
+export interface RegisteredPersonRenameResponse {
+  person_key: string;
+  person_type: string;
+  remote_id: number;
+  name: string;
+  sync_pending: boolean;
+  updated_at: string;
 }
 
 export interface IdentitySummary {
@@ -615,10 +771,13 @@ export interface DetectionDaySummary {
 }
 
 export interface DetectionDetail {
-  scope: "day" | "month";
+  scope: "day" | "month" | "period";
   value: string;
   date?: string;
   month?: string;
+  months?: number;
+  start_date?: string;
+  end_date?: string;
   subject: {
     subject_key?: string;
     name?: string;
@@ -645,6 +804,7 @@ export interface DetectionDetail {
     daily_limit?: number;
     curated?: boolean;
     full_catalog?: boolean;
+    one_photo_per_day?: boolean;
   };
 }
 
@@ -662,6 +822,50 @@ export interface UnknownMergeResponse {
   merged_names: string[];
   crops_moved: number;
   attendance_rows_merged: number;
+}
+
+export interface DuplicateReviewMember {
+  subject_id: string;
+  temporary_name: string;
+  status: string;
+  detection_count: number;
+  reference_count: number;
+  best_quality: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  strongest_similarity: number;
+}
+
+export interface DuplicateReviewEvidence {
+  left_subject_id: string;
+  right_subject_id: string;
+  similarity: number;
+  left_reference_id: number;
+  right_reference_id: number;
+  left_quality: number;
+  right_quality: number;
+  left_captured_at: string;
+  right_captured_at: string;
+}
+
+export interface DuplicateReviewCluster {
+  cluster_id: string;
+  member_count: number;
+  edge_count: number;
+  strongest_similarity: number;
+  members: DuplicateReviewMember[];
+  evidence: DuplicateReviewEvidence[];
+}
+
+export interface DuplicateReviewResponse {
+  threshold: number;
+  identity_count: number;
+  eligible_identity_count: number;
+  reference_count: number;
+  edge_count: number;
+  cluster_count: number;
+  identities_in_clusters: number;
+  clusters: DuplicateReviewCluster[];
 }
 
 export interface UnknownIgnoreResponse {

@@ -9,6 +9,10 @@ from rest_framework.views import APIView
 
 from core.face_station_auth import FaceStationAuthentication
 from core.models import FaceStationUnknownLink
+from core.services.match_schedule_template import (
+    replace_site_match_schedule_template,
+    site_match_schedule_template_payload,
+)
 
 from .face_station_service import (
     bootstrap_payload,
@@ -37,6 +41,24 @@ class FaceStationAPIView(APIView):
 class FaceStationBootstrapView(FaceStationAPIView):
     def get(self, request):
         return Response(bootstrap_payload(request, self.device))
+
+
+class FaceStationMatchScheduleTemplateView(FaceStationAPIView):
+    def get(self, request):
+        return Response(site_match_schedule_template_payload(self.device.site))
+
+    def put(self, request):
+        try:
+            payload = replace_site_match_schedule_template(
+                self.device.site,
+                request.data.get("items"),
+            )
+        except ValueError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(payload)
 
 
 class FaceStationHeartbeatView(FaceStationAPIView):

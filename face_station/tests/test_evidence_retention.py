@@ -5,11 +5,15 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 import face_station.app.store as store_module
+from face_station.app.processor import StationRuntime, WEEKLY_EVIDENCE_CLEANUP_STATE_KEY
 from face_station.app.store import LocalStore, embedding_blob
 
 
@@ -24,6 +28,92 @@ def coherent_variant(anchor: np.ndarray, seed: int, similarity: float) -> np.nda
     noise /= np.linalg.norm(noise)
     result = similarity * anchor + np.sqrt(1.0 - similarity**2) * noise
     return (result / np.linalg.norm(result)).astype(np.float32)
+
+
+def test_night_batch_curates_daily_and_cleans_once_per_local_sunday():
+    store = Mock()
+    saved_state = {}
+    store.runtime_state.side_effect = saved_state.get
+    store.set_runtime_state.side_effect = saved_state.__setitem__
+    store.curate_pending_daily_evidence.return_value = {}
+    store.compact_legacy_attendance_evidence.return_value = {}
+    store.prune_redundant_evidence.return_value = {"crops": 1}
+    store.purge_retention_quarantine.return_value = {"purged": 1}
+    runtime = SimpleNamespace(
+        store=store,
+        config_manager=SimpleNamespace(config=SimpleNamespace(daily_evidence_limit=30, evidence_safety_days=14)),
+        _state_lock=Lock(),
+    )
+
+    # Sunday in UTC starts while the station is still on Saturday.
+    saturday = datetime(2026, 11, 29, 5, 59, tzinfo=timezone.utc)
+    sunday = saturday + timedelta(minutes=1)
+    for when in (saturday, sunday, sunday + timedelta(hours=1), sunday + timedelta(days=1)):
+        StationRuntime._run_evidence_maintenance(runtime, run_at=when)
+
+    assert store.curate_pending_daily_evidence.call_count == 4
+    assert store.compact_legacy_attendance_evidence.call_count == 4
+    assert store.prune_redundant_evidence.call_count == 1
+    assert store.prune_redundant_evidence.call_args.kwargs["safety_days"] == 14
+    assert store.purge_retention_quarantine.call_count == 1
+    assert saved_state[WEEKLY_EVIDENCE_CLEANUP_STATE_KEY] == "2026-11-29"
+
+
+def test_unassigned_retention_keeps_last_calendar_month_and_protected_images(tmp_path):
+    store = LocalStore(tmp_path)
+    old = datetime(2026, 8, 21, 12, tzinfo=timezone.utc)
+    boundary = datetime(2026, 8, 22, 12, tzinfo=timezone.utc)
+    spool = store.spool_dir / "2026-08-21"
+    spool.mkdir(parents=True)
+    paths = {
+        "expired": spool / "expired.jpg",
+        "protected": spool / "protected.jpg",
+        "boundary": store.spool_dir / "boundary.jpg",
+        "outside": tmp_path / "outside.jpg",
+    }
+    for path in paths.values():
+        path.write_bytes(b"test-image")
+    for name, path in paths.items():
+        store.record_unassigned_crop(
+            captured_at=boundary if name == "boundary" else old,
+            camera="primary",
+            crop_path=str(path),
+            embedding=normalized(30),
+            quality=0.2,
+            det_score=0.7,
+            reason="calidad_insuficiente",
+            similarity=0.0,
+            match_metadata={},
+            quality_payload={},
+            analysis_version="test",
+        )
+    with store.connection() as db:
+        db.execute(
+            """insert into daily_presence
+               (subject_key,presence_date,subject_kind,first_seen_at,last_seen_at,
+                best_crop_path)
+               values ('person:1','2026-08-21','known',?,?,?)""",
+            (old.isoformat(), old.isoformat(), str(paths["protected"])),
+        )
+
+    run_at = datetime(2026, 9, 22, 12, tzinfo=timezone.utc)
+    preview = store.prune_expired_unassigned_crops(run_at=run_at, dry_run=True)
+    assert preview["cutoff_date"] == "2026-08-22"
+    assert preview["eligible"] == 3
+    assert all(path.exists() for path in paths.values())
+
+    result = store.prune_expired_unassigned_crops(
+        run_at=run_at, batch_size=1, pause_seconds=0,
+    )
+    assert result["deleted"] == 1
+    assert result["files_deleted"] == 1
+    assert result["protected_or_unsafe"] == 2
+    assert not paths["expired"].exists()
+    assert all(paths[name].exists() for name in ("protected", "boundary", "outside"))
+    assert store.unassigned_summary()["pending"] == 3
+    assert store.prune_expired_unassigned_crops(
+        run_at=run_at, pause_seconds=0,
+    )["deleted"] == 0
 
 
 def add_person(store: LocalStore, person_key: str = "student:1") -> np.ndarray:
@@ -69,6 +159,186 @@ def add_crops(
         )
         paths.append(path.resolve())
     return paths
+
+
+def add_attendance(store, kind, subject_key, seen_at, *, count=6, best_path=""):
+    with store.connection() as db:
+        db.execute(
+            """insert into daily_presence
+               (subject_key,presence_date,subject_kind,first_seen_at,last_seen_at,
+                detection_count,best_crop_path) values (?,?,?,?,?,?,?)""",
+            (subject_key, seen_at.date().isoformat(), kind, seen_at.isoformat(),
+             seen_at.isoformat(), count, str(best_path)),
+        )
+
+
+def add_evidence_candidate(store, kind, subject_key, seen_at, name, quality, *, valid=False, exists=True):
+    path = store.faces_dir / f"{name}.jpg"
+    if exists:
+        path.write_bytes(b"test image")
+    store.record_crop(
+        subject_key, kind, seen_at, str(path), 0.74, quality, "Dahua", quality_pass=valid,
+    )
+    return path
+
+
+@pytest.mark.parametrize("kind,subject_key", [("known", "student:1"), ("unknown", "unknown:1")])
+def test_attendance_retains_one_same_day_crop_without_changing_reference_quality(tmp_path, kind, subject_key):
+    store = LocalStore(tmp_path)
+    day = datetime(2026, 7, 10, 9, tzinfo=timezone.utc)
+    earlier = add_evidence_candidate(store, kind, subject_key, day - timedelta(days=1), "earlier", .99, valid=True)
+    add_attendance(store, kind, subject_key, day, best_path=earlier)
+    missing = add_evidence_candidate(store, kind, subject_key, day, "missing", .95, valid=True, exists=False)
+    rejected = add_evidence_candidate(store, kind, subject_key, day, "rejected", .92)
+    best = add_evidence_candidate(store, kind, subject_key, day, "best", .70)
+    add_evidence_candidate(store, kind, subject_key, day, "redundant", .32)
+    with store.connection() as db:
+        db.execute(
+            "update face_crops set evidence_reason='manual_rejected',evidence_selected=0 where crop_path=?",
+            (str(rejected),),
+        )
+
+    for _ in range(2):
+        report = store.curate_daily_evidence("2026-07-10", limit=1)
+        assert report["selected"] == report["attendance_fallback"] == 1
+    with store.read_connection() as db:
+        selected = db.execute(
+            """select crop_path,quality_pass,evidence_reason from face_crops
+               where seen_at>=? and evidence_selected=1""",
+            (day.date().isoformat(),),
+        ).fetchall()
+        assert [tuple(row) for row in selected] == [(str(best), 0, "attendance_fallback")]
+        assert db.execute("select evidence_reason from face_crops where crop_path=?", (str(missing),)).fetchone()[0] == "file_unavailable"
+        assert db.execute("select evidence_reason from face_crops where crop_path=?", (str(rejected),)).fetchone()[0] == "manual_rejected"
+        assert tuple(db.execute("select detection_count,retained_count from daily_detection_stats").fetchone()) == (6, 1)
+        assert db.execute("select count(*) from known_references").fetchone()[0] == 0
+        assert db.execute("select count(*) from unknown_references").fetchone()[0] == 0
+
+
+def test_curation_does_not_select_a_missing_or_explicitly_rejected_photo(tmp_path):
+    store = LocalStore(tmp_path)
+    day = datetime(2026, 7, 10, 9, tzinfo=timezone.utc)
+    add_attendance(store, "known", "student:1", day)
+    add_evidence_candidate(store, "known", "student:1", day, "missing", .95, valid=True, exists=False)
+    rejected = add_evidence_candidate(store, "known", "student:1", day, "rejected", .92)
+    with store.connection() as db:
+        db.execute(
+            "update face_crops set evidence_reason='manual_rejected',evidence_selected=0 where crop_path=?",
+            (str(rejected),),
+        )
+
+    report = store.curate_daily_evidence("2026-07-10")
+    assert report["selected"] == report["attendance_fallback"] == 0
+    with store.read_connection() as db:
+        assert tuple(db.execute("select detection_count,retained_count from daily_detection_stats").fetchone()) == (6, 0)
+
+
+def test_retention_preserves_last_same_day_photo_from_legacy_curation(tmp_path):
+    store = LocalStore(tmp_path)
+    day = datetime(2026, 7, 10, 9, tzinfo=timezone.utc)
+    earlier = add_evidence_candidate(store, "known", "student:1", day - timedelta(days=1), "earlier", .99, valid=True)
+    add_attendance(store, "known", "student:1", day, best_path=earlier)
+    best = add_evidence_candidate(store, "known", "student:1", day, "best", .70)
+    extra = add_evidence_candidate(store, "known", "student:1", day, "extra", .30)
+    add_evidence_candidate(store, "known", "student:1", day, "missing", .95, valid=True, exists=False)
+    with store.connection() as db:
+        db.execute(
+            """update face_crops set evidence_selected=0,evidence_reason='quality_rejected',
+                   evidence_curated_at=? where crop_path in (?,?)""",
+            (day.isoformat(), str(best), str(extra)),
+        )
+
+    reference = datetime(2026, 7, 21, 12, tzinfo=timezone.utc)
+    assert store.retention_preview(run_at=reference)["crops"] == 1
+    report = store.prune_redundant_evidence(run_at=reference)
+    assert report["crops"] == 1
+    assert best.is_file() and not extra.exists()
+    assert store.curate_daily_evidence("2026-07-10")["attendance_fallback"] == 1
+
+
+@pytest.mark.parametrize("kind", ["known", "unknown"])
+def test_one_attendance_photo_and_gallery_survive_weekly_retention(tmp_path, kind):
+    store = LocalStore(tmp_path)
+    day = datetime(2026, 7, 10, 10, tzinfo=timezone.utc)
+    key = "student:1" if kind == "known" else "test-unknown"
+    reference = add_evidence_candidate(store, kind, key, day, "gallery-reference", 0.63, valid=True)
+    if kind == "known":
+        add_person(store)
+        store.save_known_observation_reference(key, str(reference), normalized(40), 0.63, day, {"accepted": True})
+        add_attendance(store, kind, key, day, count=24)
+        gallery_table = "known_references"
+    else:
+        store.create_unknown(
+            normalized(40), day, str(reference), 0.63,
+            subject_id=key, temporary_name="Desconocido de prueba", quality_pass=True,
+            quality_payload={"accepted": True},
+        )
+        store.upsert_presence(key, kind, day, 0.63, detection_increment=23)
+        gallery_table = "unknown_references"
+    best = add_evidence_candidate(store, kind, key, day + timedelta(minutes=3), "best", 0.87, valid=True)
+    extra = add_evidence_candidate(store, kind, key, day + timedelta(minutes=8), "extra", 0.76, valid=True)
+    add_evidence_candidate(store, kind, key, day, "not-frontal", 0.99)
+
+    report = store.curate_daily_evidence(day.date().isoformat())
+    assert report["selected"] == 1 and report["attendance_fallback"] == 0
+    run_at = day + timedelta(days=10)
+    assert store.prune_redundant_evidence(run_at=run_at)["crops"] == 2
+    store.purge_retention_quarantine(run_at=run_at + timedelta(days=2))
+    assert reference.is_file() and best.is_file() and not extra.is_file()
+    detail = store.detection_detail(kind, key, selected_month="2026-07", attendance_only=True)
+    assert detail["summary"]["detections"] == 24
+    assert detail["total_crops"] == 1
+    assert store.crop_image_path(detail["crops"][0]["id"]) == best.resolve()
+    with store.read_connection() as db:
+        assert db.execute(f"select count(*) from {gallery_table}").fetchone()[0] == 1
+        assert db.execute("select evidence_reason from face_crops where evidence_selected=1").fetchone()[0] == "attendance_best"
+        assert db.execute("select retained_count from daily_detection_stats").fetchone()[0] == 1
+
+
+def test_legacy_compaction_is_incremental_and_does_not_change_attendance(tmp_path):
+    store = LocalStore(tmp_path)
+    day = datetime(2026, 7, 10, 9, tzinfo=timezone.utc)
+    for offset in (0, 1):
+        seen_at = day + timedelta(days=offset)
+        add_crops(store, person_key="student:1", start=seen_at, count=4)
+        assert store.curate_daily_evidence(seen_at.date().isoformat())["selected"] == 4
+        add_attendance(store, "known", "student:1", seen_at, count=24)
+    with store.connection() as db:
+        db.execute("insert into crop_processing_stats(capture_date,status,item_count,file_bytes) values ('2026-07-10','pending',1,1)")
+    assert store.compact_legacy_attendance_evidence(max_groups=1) == {"groups": 1, "selected": 1}
+    with store.read_connection() as db:
+        assert [tuple(row) for row in db.execute(
+            "select evidence_date,retained_count from daily_detection_stats order by evidence_date"
+        )] == [("2026-07-10", 4), ("2026-07-11", 1)]
+        assert db.execute("select sum(detection_count) from daily_presence").fetchone()[0] == 48
+        assert db.execute("select count(*) from face_crops").fetchone()[0] == 8
+    assert store.compact_legacy_attendance_evidence()["groups"] == 0
+
+
+def test_attendance_history_lists_every_attended_day_including_missing_evidence(tmp_path):
+    store = LocalStore(tmp_path)
+    add_person(store)
+    day = datetime(2026, 7, 10, 9, tzinfo=timezone.utc)
+    add_attendance(store, "known", "student:1", day)
+    add_attendance(store, "known", "student:1", day - timedelta(days=30))
+    # Already stored, but not necessarily curated yet: return the best actual photo, not the latest.
+    candidates = {
+        "best": add_evidence_candidate(store, "known", "student:1", day, "best", 0.87, valid=True),
+        "latest": add_evidence_candidate(store, "known", "student:1", day + timedelta(minutes=5), "latest", 0.76, valid=True),
+        "rejected": add_evidence_candidate(store, "known", "student:1", day, "rejected", 0.98, valid=True),
+    }
+    add_evidence_candidate(store, "known", "student:1", day, "missing", 0.99, valid=True, exists=False)
+    add_evidence_candidate(store, "known", "student:1", day + timedelta(days=1), "no-attendance", 0.99, valid=True)
+    with store.connection() as db:
+        db.execute("update face_crops set evidence_reason='manual_rejected',evidence_selected=0 where crop_path=?", (str(candidates["rejected"].resolve()),))
+
+    result = store.detection_detail("known", "student:1", selected_month="2026-07", selected_months=6, attendance_only=True)
+    assert result["evidence_policy"]["one_photo_per_day"] is True
+    assert result["next_cursor"] is None
+    assert result["summary"]["attendance_days"] == 2
+    assert [(row["date"], row["crops"]) for row in result["days"]] == [("2026-07-10", 1), ("2026-06-10", 0)]
+    assert len(result["crops"]) == 1
+    assert store.crop_image_path(result["crops"][0]["id"]) == candidates["best"].resolve()
 
 
 def test_daily_curation_keeps_thirty_and_preserves_detection_total(tmp_path):

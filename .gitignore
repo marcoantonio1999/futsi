@@ -17,6 +17,11 @@ back/staticfiles/
 front/node_modules/
 front/dist/
 front/.env.local
+/face_station/app/static-react/beverages/
+/face_station/app/static-react/attendance-review/
+/face_station/app/static-react/nocturno-review/
+/face_station/app/static-react/betis-academy/weekly/
+/face_station/app/static-react/betis-academy/registration.json
 
 # OS / editor
 .DS_Store

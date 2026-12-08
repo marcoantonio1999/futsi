@@ -1,60 +1,61 @@
 import type { ButtonHTMLAttributes, ReactNode } from "react";
-import { AlertCircle, LoaderCircle } from "lucide-react";
+import { AlertCircle, LoaderCircle, X } from "lucide-react";
+import { Button as UiButton } from "../../components/ui/button";
+import { Card, CardDescription, CardHeader, CardTitle, cardClassName } from "../../components/ui/card";
+import { cn } from "../../lib/utils";
 
-export const panelClass = "overflow-hidden rounded-xl border border-emerald-950/10 bg-white shadow-[0_10px_35px_rgba(6,78,59,0.06)]";
+export const panelClass = `overflow-hidden ${cardClassName}`;
 
 export function Button({
   tone = "secondary",
   className = "",
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement> & { tone?: "primary" | "secondary" | "danger" }) {
-  const tones = {
-    primary: "border-emerald-700 bg-emerald-700 text-white shadow-sm hover:border-emerald-800 hover:bg-emerald-800",
-    secondary: "border-zinc-200 bg-white text-zinc-700 hover:border-emerald-200 hover:bg-emerald-50 hover:text-emerald-800",
-    danger: "border-red-200 bg-white text-red-700 hover:bg-red-50",
-  };
+  const variants = { primary: "default", secondary: "outline", danger: "destructive" } as const;
+  return <UiButton variant={variants[tone]} className={className} {...props} />;
+}
+
+export function ModalCloseButton({ onClick, label = "Cerrar", disabled }: { onClick: () => void; label?: string; disabled?: boolean }) {
   return (
-    <button
-      className={`inline-flex min-h-9 items-center justify-center gap-2 rounded-lg border px-3 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${tones[tone]} ${className}`}
-      {...props}
-    />
+    <Button type="button" className="size-9 shrink-0 p-0 text-muted-foreground" aria-label={label} onClick={onClick} disabled={disabled}>
+      <X size={17} aria-hidden="true" />
+    </Button>
   );
 }
 
-export function MetricCard({ label, value, detail, accent = "emerald" }: { label: string; value: ReactNode; detail: ReactNode; accent?: "emerald" | "blue" | "violet" | "amber" }) {
+export function MetricCard({ label, value, detail, accent = "emerald", className }: { label: string; value: ReactNode; detail: ReactNode; accent?: "emerald" | "blue" | "violet" | "amber"; className?: string }) {
   const accents = {
-    emerald: "from-emerald-500 to-emerald-700",
-    blue: "from-blue-500 to-blue-700",
-    violet: "from-violet-500 to-violet-700",
-    amber: "from-amber-400 to-amber-600",
+    emerald: "bg-emerald-500",
+    blue: "bg-blue-500",
+    violet: "bg-violet-500",
+    amber: "bg-amber-500",
   };
   return (
-    <article className="relative min-w-0 overflow-hidden rounded-xl border border-emerald-950/10 bg-white px-4 py-3.5 shadow-[0_8px_28px_rgba(6,78,59,0.05)]">
-      <span className={`absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r ${accents[accent]}`} />
-      <p className="truncate text-[10px] font-extrabold uppercase tracking-[0.09em] text-zinc-500">{label}</p>
-      <strong className="mt-1.5 block truncate text-[23px] font-bold leading-none tracking-tight text-zinc-900">{value}</strong>
-      <small className="mt-2 block truncate text-[11px] text-zinc-500">{detail}</small>
-    </article>
+    <Card className={cn("station-metric min-w-0 p-4", className)}>
+      <p className="flex items-center gap-2 text-xs font-medium text-muted-foreground"><span className={`size-1.5 shrink-0 rounded-full ${accents[accent]}`} />{label}</p>
+      <strong className="mt-2 block truncate text-2xl font-semibold leading-none tracking-tight tabular-nums">{value}</strong>
+      {detail ? <small className="mt-2 block text-[11px] leading-4 text-muted-foreground">{detail}</small> : null}
+    </Card>
   );
 }
 
 export function SectionHeading({ eyebrow, title, description, action }: { eyebrow?: string; title: string; description?: string; action?: ReactNode }) {
   return (
-    <div className="flex flex-col gap-3 border-b border-zinc-100 px-5 py-4 sm:flex-row sm:items-start sm:justify-between">
+    <CardHeader className="flex-col border-b border-border sm:flex-row">
       <div className="min-w-0">
-        {eyebrow ? <p className="mb-1 text-[9px] font-extrabold uppercase tracking-[0.12em] text-emerald-700">{eyebrow}</p> : null}
-        <h2 className="text-base font-bold tracking-tight text-zinc-900">{title}</h2>
-        {description ? <p className="mt-1 max-w-2xl text-xs leading-5 text-zinc-500">{description}</p> : null}
+        {eyebrow ? <p className="mb-1 text-[11px] font-medium text-muted-foreground">{eyebrow}</p> : null}
+        <CardTitle>{title}</CardTitle>
+        {description ? <CardDescription className="mt-1 max-w-2xl">{description}</CardDescription> : null}
       </div>
       {action}
-    </div>
+    </CardHeader>
   );
 }
 
 export function EmptyState({ title, detail, error = false, action }: { title: string; detail?: string; error?: boolean; action?: ReactNode }) {
   return (
-    <div className="col-span-full flex min-h-48 flex-col items-center justify-center px-6 py-10 text-center">
-      <span className={`mb-3 grid size-11 place-items-center rounded-full ${error ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"}`}>
+    <div className="col-span-full flex min-h-40 flex-col items-center justify-center px-6 py-8 text-center">
+      <span className={`mb-3 grid size-10 place-items-center rounded-lg border ${error ? "border-red-200 bg-red-50 text-red-600" : "border-border bg-muted text-muted-foreground"}`}>
         {error ? <AlertCircle size={20} /> : <span className="text-lg font-bold">···</span>}
       </span>
       <strong className="text-sm text-zinc-800">{title}</strong>
@@ -76,7 +77,7 @@ export function FilterChip({ active, children, ...props }: ButtonHTMLAttributes<
   return (
     <button
       aria-pressed={active}
-      className={`min-h-8 rounded-full border px-3 text-[10px] font-bold transition ${active ? "border-emerald-200 bg-emerald-50 text-emerald-800 shadow-sm" : "border-zinc-200 bg-white text-zinc-500 hover:border-zinc-300 hover:text-zinc-800"}`}
+      className={`min-h-8 rounded-md border px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 ${active ? "border-border bg-muted text-foreground" : "border-transparent bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground"}`}
       type="button"
       {...props}
     >

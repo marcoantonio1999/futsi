@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import subprocess
+import sysconfig
 import tempfile
 import time
 from collections import deque
@@ -20,6 +22,7 @@ import numpy as np
 
 from .camera import CameraWorker
 from .config import ConfigManager
+from .embedding_cache import CropEmbeddingCache, crop_source_key, model_cache_key
 from .futsi_client import FutsiClient
 from .face_quality import FaceQualityEvaluator, FaceQualityThresholds
 from .mjpeg_stream import MjpegStreamError, OctetStreamJpegParser
@@ -58,11 +61,13 @@ from .recorded_pipeline import (
     segment_job_summary_in_roots,
     update_segment_job,
 )
+from .recorded_retention import contained_recording_path, orphan_recording_plan, purge_orphan_recordings
 from .semantic_reference import SEMANTIC_REFERENCE_VERSION, SemanticReferenceGate
-from .store import LocalStore, UNKNOWN_INACTIVE_STATUSES
+from .store import LOCAL_STUDENT_REFERENCE_PREFIX, LocalStore, UNKNOWN_INACTIVE_STATUSES
 from .synchronizer import StationSynchronizer
 from .time_utils import BUSINESS_TIME_ZONE, business_time
 from .unknown_gallery import (
+    UNKNOWN_MATCHER_VERSION,
     PreparedUnknownGallery,
     match_prepared_unknown_gallery,
     prepare_unknown_gallery,
@@ -96,9 +101,13 @@ BATCH_PERSISTENT_REFRESH_CROPS = 128
 BATCH_RECENT_REFRESH_SECONDS = 300.0
 LIVE_RECENT_REFRESH_SECONDS = 1.0
 AUTOMATIC_BATCH_COMPLETED_STATE_KEY = "automatic_batch_completed_date"
+AUTOMATIC_BATCH_DEFERRED_STATE_KEY = "automatic_batch_deferred_date"
 NIGHT_BATCH_WRITE_STATE_KEY = "night_batch_write_state"
 UNKNOWN_RECONCILIATION_STATE_KEY = "unknown_reconciliation_last"
 EVIDENCE_MAINTENANCE_STATE_KEY = "evidence_maintenance_last"
+WEEKLY_EVIDENCE_CLEANUP_STATE_KEY = "weekly_evidence_cleanup_completed_date"
+UNASSIGNED_RETENTION_STATE_KEY = "unassigned_retention_last"
+CROP_CLEANUP_WEEKDAY = 6  # Sunday in the station's time zone.
 RECORDED_ACTIVITY_PADDING_SECONDS = 1.0
 RECORDED_MJPEG_BATCH_SIZE = 10
 RECORDED_MJPEG_SINGLE_PASS_ENABLED = True
@@ -154,6 +163,7 @@ class StationRuntime:
         self.config_manager = config_manager
         self.store = LocalStore(config_manager.data_dir)
         self._state_lock = RLock()
+        self._bootstrap_lock = Lock()
         self._preview_lock = RLock()
         self._lifecycle_lock = RLock()
         self._stop = Event()
@@ -163,6 +173,7 @@ class StationRuntime:
         self._manual_batch_requested = Event()
         self._manual_batch_cancel_requested = Event()
         self._automatic_batch_requested = Event()
+        self._batch_defer_requested = Event()
         self._manual_detection_ready = Event()
         self._processing_thread: Thread | None = None
         self._sync_thread: Thread | None = None
@@ -182,6 +193,15 @@ class StationRuntime:
         self._detectors: dict[str, FaceDetector] = {}
         self._gpu_lock = Lock()
         self._night_engine_lock = Lock()
+        self._embedding_cache: CropEmbeddingCache | None = None
+        self._embedding_cache_model_key: str | None = None
+        self._embedding_cache_consumed_ids: list[int] = []
+        self._embedding_precompute_next_at = 0.0
+        self._embedding_idle_since = time.monotonic()
+        self._embedding_precompute_status = {
+            "state": "disabled", "prepared": 0, "cache_hits": 0,
+            "last_batch_size": 0, "last_latency_ms": 0.0, "last_error": "",
+        }
         self._reconciliation_lock = Lock()
         self._preview_jpegs = {"primary": placeholder_frame("La estacion esta detenida")}
         self._recent_date = datetime.now(
@@ -224,9 +244,15 @@ class StationRuntime:
         self._state = "stopped"
         self._last_error = ""
         self._last_bootstrap_at = ""
+        self._night_roster_prepared_date = ""
         self._site_name = "Sin sincronizar"
         self._device_name = "Estacion local"
         self._station_id = ""
+        saved_device = json.loads(self.store.runtime_state("bootstrap_device", "{}"))
+        self._last_bootstrap_at = saved_device.get("last_bootstrap_at", "")
+        self._site_name = saved_device.get("site_name", self._site_name)
+        self._device_name = saved_device.get("device_name", self._device_name)
+        self._station_id = saved_device.get("station_id", "")
         self._provider = "Sin cargar"
         self._target_fps = 1.0
         self._processing_fps = 0.0
@@ -287,6 +313,9 @@ class StationRuntime:
         self._automatic_batch_completed_date = self.store.runtime_state(
             AUTOMATIC_BATCH_COMPLETED_STATE_KEY
         )
+        self._automatic_batch_deferred_date = self.store.runtime_state(
+            AUTOMATIC_BATCH_DEFERRED_STATE_KEY
+        )
         self._automatic_batch_started_at = ""
         self._automatic_batch_finished_at = ""
         self._automatic_batch_initial_pending = 0
@@ -312,6 +341,7 @@ class StationRuntime:
             except (TypeError, ValueError):
                 self._reconciliation_status = {}
         self._evidence_maintenance_status: dict = {}
+        self._unassigned_cleanup_thread: Thread | None = None
         stored_maintenance = self.store.runtime_state(
             EVIDENCE_MAINTENANCE_STATE_KEY
         )
@@ -335,6 +365,10 @@ class StationRuntime:
         self._recorded_nvjpeg: NvJpegCudaDecoder | None = None
         self._recorded_last_queue_refresh = 0.0
         self._recorded_last_cleanup = 0.0
+        self._storage_maintenance_thread: Thread | None = None
+        self._storage_maintenance_stop = Event()
+        self._storage_maintenance_lock = RLock()
+        self._storage_maintenance_status: dict = {}
         self._recorded_pipeline_status: dict = {
             "enabled": False,
             "state": "disabled",
@@ -355,6 +389,33 @@ class StationRuntime:
     def running(self) -> bool:
         return bool(self._processing_thread and self._processing_thread.is_alive())
 
+    def start_storage_maintenance(self) -> None:
+        """Service-owned janitor: remains available when the detector stops/errors."""
+        with self._storage_maintenance_lock:
+            if self._storage_maintenance_thread and self._storage_maintenance_thread.is_alive():
+                return
+            self._storage_maintenance_stop.clear()
+            self._storage_maintenance_thread = Thread(
+                target=self._storage_maintenance_loop, name="futsi-video-retention", daemon=True,
+            )
+            self._storage_maintenance_thread.start()
+
+    def stop_storage_maintenance(self) -> None:
+        self._storage_maintenance_stop.set()
+        worker = self._storage_maintenance_thread
+        if worker and worker is not current_thread():
+            worker.join(timeout=10.0)
+
+    def _storage_maintenance_loop(self) -> None:
+        while not self._storage_maintenance_stop.is_set():
+            try:
+                self._cleanup_recorded_originals()
+            except Exception as exc:
+                LOGGER.exception("Fallo de mantenimiento de videos; se reintentara")
+                with self._state_lock:
+                    self._storage_maintenance_status = {"last_error": str(exc), "finished_at": datetime.now(timezone.utc).isoformat()}
+            self._storage_maintenance_stop.wait(60.0)
+
     def _worker_threads(self) -> list[tuple[str, Thread]]:
         """Return every runtime-owned worker without hiding duplicate references."""
         workers: list[tuple[str, Thread | None]] = [
@@ -362,6 +423,7 @@ class StationRuntime:
             ("sync", self._sync_thread),
             ("persistence", self._persistence_thread),
             ("batch", self._batch_thread),
+            ("unassigned-cleanup", self._unassigned_cleanup_thread),
         ]
         workers.extend(
             (f"raw-{index + 1}", thread)
@@ -419,16 +481,26 @@ class StationRuntime:
                     "No se puede iniciar otro motor mientras siguen activos "
                     f"workers anteriores: {', '.join(active)}."
                 )
+            config = self.config_manager.config
+            now = datetime.now(BUSINESS_TIME_ZONE)
+            mode = config.operation_mode(now)
+            if mode == "stopped" or (mode == "night" and not self._automatic_batch_due_date(now)):
+                raise RuntimeError("La estación está fuera de su horario de operación.")
             self._stop.clear()
             self._manual_batch_requested.clear()
             self._manual_batch_cancel_requested.clear()
             self._automatic_batch_requested.clear()
+            self._batch_defer_requested.clear()
             self._manual_detection_ready.clear()
             self._automatic_batch_active = False
             self._automatic_batch_run_date = ""
             self._automatic_batch_completed_date = self.store.runtime_state(
                 AUTOMATIC_BATCH_COMPLETED_STATE_KEY
             )
+            self._automatic_batch_deferred_date = self.store.runtime_state(
+                AUTOMATIC_BATCH_DEFERRED_STATE_KEY
+            )
+            self._embedding_idle_since = time.monotonic()
             self._automatic_batch_started_at = ""
             self._automatic_batch_finished_at = ""
             self._automatic_batch_initial_pending = 0
@@ -477,7 +549,6 @@ class StationRuntime:
             self._raw_frame_last_error = ""
             self._raw_frame_last_latency_ms = 0.0
             self.store.recover_processing_crops()
-            config = self.config_manager.config
             definitions = self._camera_definitions(config)
             if config.recorded_detection_enabled:
                 storage_value = str(config.recorded_video_dir).strip()
@@ -594,8 +665,9 @@ class StationRuntime:
                     key: placeholder_frame(f"Esperando video de {details['label']}")
                     for key, details in definitions.items()
                 }
-            for camera in self._cameras.values():
-                camera.start()
+            if mode == "capture":
+                for camera in self._cameras.values():
+                    camera.start()
             self._started_at = datetime.now(timezone.utc).isoformat()
             self._set_state("starting", "")
             # Cleared only after all camera starts succeeded. The raw workers
@@ -649,6 +721,7 @@ class StationRuntime:
                     self._processing_thread,
                     self._sync_thread,
                     self._batch_thread,
+                    self._unassigned_cleanup_thread,
                 )
                 if thread is not None
             ]
@@ -705,6 +778,9 @@ class StationRuntime:
             self._persistence_thread = None
             self._raw_frame_threads = []
             self._batch_thread = None
+            self._flush_consumed_embedding_cache()
+            self._embedding_cache = None
+            self._embedding_cache_model_key = None
             self._engine = None
             self._detector = None
             self._detectors = {}
@@ -770,6 +846,15 @@ class StationRuntime:
             self._manual_batch_cancel_requested.set()
             self._manual_batch_status = "cancelling"
         return {"cancelling": True}
+
+    def request_defer_night_batch(self) -> dict:
+        """Explicitly defer today's run, not falsely mark it complete."""
+        run_date = datetime.now(BUSINESS_TIME_ZONE).date().isoformat()
+        self.store.set_runtime_state(AUTOMATIC_BATCH_DEFERRED_STATE_KEY, run_date)
+        with self._state_lock:
+            self._automatic_batch_deferred_date = run_date
+            self._batch_defer_requested.set()
+        return {"deferring": True, "deferred_date": run_date}
 
     def latest_preview(self, camera_key: str = "primary") -> bytes:
         with self._preview_lock:
@@ -915,6 +1000,7 @@ class StationRuntime:
                 },
                 "recorded_pipeline": {
                     **dict(self._recorded_pipeline_status),
+                    "maintenance": dict(self._storage_maintenance_status),
                     "current": dict(
                         self._recorded_pipeline_status.get("current") or {}
                     ),
@@ -936,6 +1022,11 @@ class StationRuntime:
                     "embedding_batch_size": config.night_embedding_batch_size,
                     "embedding_batches": self._batch_embedding_batches,
                     "embedding_batch_failures": self._batch_embedding_batch_failures,
+                    "embedding_precompute": {
+                        **self._embedding_precompute_status,
+                        "enabled": bool(config.embedding_precompute_enabled),
+                        "cache_path": str(self._embedding_cache.path) if self._embedding_cache else "",
+                    },
                     "sqlite_writes": {
                         "configured": bool(config.night_batch_atomic_commit_enabled),
                         "mode": "atomic" if self._batch_atomic_commit_active else "legacy",
@@ -949,6 +1040,7 @@ class StationRuntime:
                         "active": self._automatic_batch_active,
                         "run_date": self._automatic_batch_run_date,
                         "completed_date": self._automatic_batch_completed_date,
+                        "deferred_date": self._automatic_batch_deferred_date,
                         "started_at": self._automatic_batch_started_at,
                         "finished_at": self._automatic_batch_finished_at,
                         "initial_pending": self._automatic_batch_initial_pending,
@@ -972,7 +1064,8 @@ class StationRuntime:
                     "reconciliation": dict(self._reconciliation_status),
                     "evidence_maintenance": {
                         **dict(self._evidence_maintenance_status),
-                        "daily_limit": int(config.daily_evidence_limit),
+                        "daily_limit": 1,
+                        "non_attendance_audit_limit": int(config.daily_evidence_limit),
                         "safety_days": int(config.evidence_safety_days),
                         "gallery_limit": 12,
                     },
@@ -987,6 +1080,7 @@ class StationRuntime:
                     "current": self._reference_current,
                 },
                 "reference_admission": {
+                    "unknown_matcher": UNKNOWN_MATCHER_VERSION,
                     "strict_quality_enabled": bool(config.quality_filter_enabled),
                     "semantic_filter_enabled": bool(
                         config.semantic_reference_filter_enabled
@@ -1530,6 +1624,7 @@ class StationRuntime:
                 if job is not None:
                     job_path, payload = job
                     self._process_recorded_segment_job(job_path, payload)
+                    self._embedding_idle_since = time.monotonic()
                     continue
 
                 self._refresh_recorded_pipeline_queue()
@@ -1554,8 +1649,12 @@ class StationRuntime:
                 if self._benchmark_requested.is_set():
                     self._benchmark_requested.clear()
                     self._run_benchmark()
-                self._cleanup_recorded_originals()
                 self._set_recorded_pipeline_state("recording")
+                if self._run_idle_embedding_batch():
+                    # Return to the video scheduler after every small batch.
+                    # Capture workers continue recording independently.
+                    self._stop.wait(0.05)
+                    continue
                 self._stop.wait(0.25)
         except Exception as exc:
             LOGGER.exception("El pipeline de video grabado se detuvo")
@@ -4265,7 +4364,18 @@ class StationRuntime:
         return int(getattr(self._persistence_queue, "unfinished_tasks", 0)) <= 0
 
     def _cleanup_recorded_originals(self) -> None:
+        with self._storage_maintenance_lock:
+            self._run_recorded_cleanup()
+
+    def _run_recorded_cleanup(self) -> None:
+        config = self.config_manager.config
         roots = self._recorded_storage_roots
+        if not roots and config.recorded_detection_enabled:
+            roots = tuple(dict.fromkeys(
+                Path(value).expanduser().resolve()
+                for value in (config.recorded_hot_video_dir, config.recorded_video_dir or str(self.config_manager.data_dir / "video-segments"))
+                if value
+            ))
         if not roots:
             return
         monotonic_now = time.monotonic()
@@ -4273,161 +4383,241 @@ class StationRuntime:
             return
         self._recorded_last_cleanup = monotonic_now
         now = datetime.now(timezone.utc)
-        self._reconcile_match_video_evidence(now)
-        for job_path, payload in list_segment_jobs_in_roots(
-            roots,
-            statuses={"done"},
-        ):
-            evidence_status = str(payload.get("evidence_status") or "")
-            evidence_path = Path(str(payload.get("evidence_video_path") or ""))
-            if evidence_status in {"candidate", "candidate_fallback", "retained"}:
-                if evidence_path.is_file():
-                    continue
-            if payload.get("original_deleted"):
-                updated_at = str(payload.get("updated_at") or "")
-                try:
-                    updated = datetime.fromisoformat(updated_at)
-                except ValueError:
-                    continue
-                if now - updated >= timedelta(days=7):
-                    job_path.unlink(missing_ok=True)
-                continue
-            delete_after = str(payload.get("delete_after") or "")
-            if not delete_after:
+        jobs = list_segment_jobs_in_roots(roots)
+        errors = self._reconcile_match_video_evidence(now, jobs=jobs, roots=roots) or []
+        originals_deleted = 0
+        original_bytes = 0
+        for job_path, payload in jobs:
+            if payload.get("status") != "done" or contained_recording_path(job_path, roots) is None:
                 continue
             try:
-                due = datetime.fromisoformat(delete_after)
+                size = self._cleanup_completed_original(job_path, payload, roots, now)
+                if size is not None:
+                    originals_deleted += 1
+                    original_bytes += size
+            except Exception as exc:
+                errors.append(f"{job_path}: {exc}")
+                LOGGER.exception("No se pudo limpiar el original procesado %s", job_path)
+
+        with self.store.read_connection() as db:
+            protected = [row[0] for row in db.execute(
+                "select evidence_video_path from match_evidence_videos "
+                "where evidence_status in ('candidate','candidate_fallback','retained')"
+            )]
+        plan = orphan_recording_plan(roots, jobs, protected_paths=protected, run_at=now)
+        orphan_result = purge_orphan_recordings(plan, roots, self.config_manager.data_dir / "maintenance")
+        with self._state_lock:
+            self._storage_maintenance_status = {
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "last_error": "; ".join(errors[:3]),
+                "originals_deleted": originals_deleted, "original_bytes": original_bytes,
+                "orphans": orphan_result,
+            }
+        if originals_deleted or orphan_result["deleted"]:
+            LOGGER.info("Limpieza de videos: %s originales procesados, %s huerfanos; %s bytes liberados", originals_deleted, orphan_result["deleted"], original_bytes + orphan_result["bytes"])
+
+    def _cleanup_completed_original(self, job_path, payload, roots, now) -> int | None:
+        evidence_status = str(payload.get("evidence_status") or "")
+        evidence_path = Path(str(payload.get("evidence_video_path") or ""))
+        if evidence_status in {"candidate", "candidate_fallback", "retained"}:
+            if evidence_path.is_file():
+                return None
+        if payload.get("original_deleted"):
+            updated_at = str(payload.get("updated_at") or "")
+            try:
+                updated = datetime.fromisoformat(updated_at)
             except ValueError:
-                continue
-            if due > now:
-                continue
-            video_path = Path(str(payload.get("path") or ""))
-            video_path.unlink(missing_ok=True)
-            if not video_path.exists():
-                mjpeg_index_path(video_path).unlink(missing_ok=True)
-            update_segment_job(
-                job_path,
-                original_deleted=not video_path.exists(),
-                deleted_at=now.isoformat(),
-            )
-
-    def _reconcile_match_video_evidence(self, now: datetime) -> None:
-        roots = self._recorded_storage_roots
-        if not roots:
-            return
-        for job_path, payload in list_segment_jobs_in_roots(
-            roots,
-            statuses={"done"},
-        ):
-            status = str(payload.get("evidence_status") or "")
-            if status not in {"candidate", "candidate_fallback", "retained"}:
-                continue
-            evidence_path = Path(str(payload.get("evidence_video_path") or ""))
-            if status == "retained":
-                due_text = str(payload.get("evidence_delete_after") or "")
-                try:
-                    due = datetime.fromisoformat(due_text)
-                except ValueError:
-                    continue
-                if due > now:
-                    continue
-                evidence_path.unlink(missing_ok=True)
-                same_as_original = evidence_path == Path(
-                    str(payload.get("path") or "")
-                )
-                expired_payload = update_segment_job(
-                    job_path,
-                    evidence_status="expired",
-                    evidence_deleted_at=now.isoformat(),
-                    evidence_file_bytes=0,
-                    original_deleted=(
-                        not evidence_path.exists()
-                        if same_as_original
-                        else bool(payload.get("original_deleted"))
-                    ),
-                )
-                self._index_match_evidence_job(job_path, expired_payload)
-                continue
-
+                return None
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+            if now - updated >= timedelta(days=7):
+                job_path.unlink(missing_ok=True)
+            return None
+        delete_after = str(payload.get("delete_after") or "")
+        if not delete_after:
+            # Legacy completed jobs had no deadline and were never collected.
+            # Use a conservative seven-day grace, never the pending queue.
+            completed = str(payload.get("processed_at") or payload.get("finished_at") or payload.get("started_at") or "")
             try:
-                started = datetime.fromisoformat(str(payload["started_at"])).astimezone(
-                    BUSINESS_TIME_ZONE
-                )
-            except (KeyError, ValueError):
-                continue
-            duration = max(0.0, float(payload.get("duration_seconds") or 0.0))
-            ends = started + timedelta(seconds=duration)
-            decision = self.store.match_video_decision(
-                started.date().isoformat(),
-                started.isoformat(),
-                ends.isoformat(),
-            )
-            if not decision.get("ready"):
-                continue
-            windows = list(decision.get("windows") or [])
-            if not windows:
-                evidence_path.unlink(missing_ok=True)
-                same_as_original = evidence_path == Path(
-                    str(payload.get("path") or "")
-                )
-                discarded_payload = update_segment_job(
-                    job_path,
-                    evidence_status="discarded",
-                    evidence_deleted_at=now.isoformat(),
-                    evidence_file_bytes=0,
-                    original_deleted=(
-                        not evidence_path.exists()
-                        if same_as_original
-                        else bool(payload.get("original_deleted"))
-                    ),
-                )
-                self._index_match_evidence_job(job_path, discarded_payload)
-                continue
+                completed_at = datetime.fromisoformat(completed)
+                if completed_at.tzinfo is None:
+                    completed_at = completed_at.replace(tzinfo=timezone.utc)
+                delete_after = (completed_at + timedelta(days=7)).isoformat()
+            except ValueError:
+                return None
+        try:
+            due = datetime.fromisoformat(delete_after)
+        except ValueError:
+            return None
+        if due.tzinfo is None:
+            due = due.replace(tzinfo=timezone.utc)
+        if due > now:
+            return None
+        video_path = contained_recording_path(str(payload.get("path") or ""), roots)
+        if video_path is None:
+            return None
+        size = video_path.stat().st_size if video_path.is_file() else 0
+        video_path.unlink(missing_ok=True)
+        if not video_path.exists():
+            mjpeg_index_path(video_path).unlink(missing_ok=True)
+        update_segment_job(
+            job_path,
+            original_deleted=not video_path.exists(),
+            deleted_at=now.isoformat(),
+        )
+        return size
 
-            retain_until = max(
-                datetime.fromisoformat(str(window["ends_at"]))
-                for window in windows
-            ) + timedelta(days=MATCH_EVIDENCE_RETENTION_DAYS)
-            retained_path = evidence_path
-            if status == "candidate" and evidence_path.is_file():
-                # A hot-tier job can point at a proxy already archived on F:.
-                # Keep the retained proxy on the tier that owns the evidence;
-                # Path.replace cannot cross Windows volumes and the original
-                # video job location is not authoritative for this file.
-                evidence_root = job_path.parents[2]
-                resolved_evidence = evidence_path.resolve()
-                for storage_root in roots:
-                    resolved_root = storage_root.resolve()
-                    try:
-                        resolved_evidence.relative_to(resolved_root)
-                    except ValueError:
-                        continue
-                    evidence_root = resolved_root
-                    break
-                retained_path = (
-                    evidence_root
-                    / "_match-evidence"
-                    / "retained"
-                    / started.date().isoformat()
-                    / str(payload.get("camera_key") or "camera")
-                    / evidence_path.name
+    def _reconcile_match_video_evidence(self, now: datetime, *, jobs=None, roots=None) -> list[str]:
+        roots = roots or self._recorded_storage_roots
+        if not roots:
+            return []
+        jobs = jobs if jobs is not None else list_segment_jobs_in_roots(roots)
+        unfinished_dates: set[str] = set()
+        for _, payload in jobs:
+            if payload.get("status") not in {"pending", "indexing", "processing", "error"}:
+                continue
+            try:
+                start = datetime.fromisoformat(str(payload["started_at"])).astimezone(BUSINESS_TIME_ZONE)
+                end = (
+                    datetime.fromisoformat(str(payload["finished_at"])).astimezone(BUSINESS_TIME_ZONE)
+                    if payload.get("finished_at")
+                    else start + timedelta(seconds=max(0.0, float(payload.get("duration_seconds") or 0.0)))
                 )
-                retained_path.parent.mkdir(parents=True, exist_ok=True)
-                evidence_path.replace(retained_path)
-            retained_payload = update_segment_job(
+                unfinished_dates.add(start.date().isoformat())
+                unfinished_dates.add(end.date().isoformat())
+            except (KeyError, ValueError):
+                # Unknown dates must not authorize deleting any candidates.
+                unfinished_dates.add("*")
+        errors = []
+        for job_path, payload in jobs:
+            try:
+                self._reconcile_recorded_evidence_job(job_path, payload, now, roots, unfinished_dates)
+            except Exception as exc:
+                errors.append(f"{job_path}: {exc}")
+                LOGGER.exception("No se pudo mantener la evidencia de %s", job_path)
+        return errors
+
+    def _reconcile_recorded_evidence_job(self, job_path, payload, now, roots, unfinished_dates) -> None:
+        if payload.get("status") != "done":
+            return
+        status = str(payload.get("evidence_status") or "")
+        if status not in {"candidate", "candidate_fallback", "retained"}:
+            return
+        evidence_path = contained_recording_path(str(payload.get("evidence_video_path") or ""), roots)
+        if evidence_path is None or contained_recording_path(job_path, roots) is None:
+            return
+        if status == "retained":
+            due_text = str(payload.get("evidence_delete_after") or "")
+            try:
+                due = datetime.fromisoformat(due_text)
+            except ValueError:
+                return
+            if due.tzinfo is None:
+                due = due.replace(tzinfo=timezone.utc)
+            if due > now:
+                return
+            evidence_path.unlink(missing_ok=True)
+            same_as_original = evidence_path == Path(
+                str(payload.get("path") or "")
+            )
+            expired_payload = update_segment_job(
                 job_path,
-                evidence_status="retained",
-                evidence_video_path=str(retained_path),
-                evidence_window_ids=[int(window["id"]) for window in windows],
-                evidence_delete_after=retain_until.isoformat(),
-                evidence_retained_at=now.isoformat(),
-                delete_after=(
-                    retain_until.isoformat()
-                    if status == "candidate_fallback"
-                    else str(payload.get("delete_after") or "")
+                evidence_status="expired",
+                evidence_deleted_at=now.isoformat(),
+                evidence_file_bytes=0,
+                original_deleted=(
+                    not evidence_path.exists()
+                    if same_as_original
+                    else bool(payload.get("original_deleted"))
                 ),
             )
-            self._index_match_evidence_job(job_path, retained_payload)
+            self._index_match_evidence_job(job_path, expired_payload)
+            payload.update(expired_payload)
+            return
+
+        try:
+            started = datetime.fromisoformat(str(payload["started_at"])).astimezone(
+                BUSINESS_TIME_ZONE
+            )
+        except (KeyError, ValueError):
+            return
+        if "*" in unfinished_dates or started.date().isoformat() in unfinished_dates:
+            return
+        duration = max(0.0, float(payload.get("duration_seconds") or 0.0))
+        ends = started + timedelta(seconds=duration)
+        decision = self.store.match_video_decision(
+            started.date().isoformat(),
+            started.isoformat(),
+            ends.isoformat(),
+        )
+        if not decision.get("ready"):
+            return
+        windows = list(decision.get("windows") or [])
+        if not windows:
+            evidence_path.unlink(missing_ok=True)
+            same_as_original = evidence_path == Path(
+                str(payload.get("path") or "")
+            )
+            discarded_payload = update_segment_job(
+                job_path,
+                evidence_status="discarded",
+                evidence_deleted_at=now.isoformat(),
+                evidence_file_bytes=0,
+                original_deleted=(
+                    not evidence_path.exists()
+                    if same_as_original
+                    else bool(payload.get("original_deleted"))
+                ),
+            )
+            self._index_match_evidence_job(job_path, discarded_payload)
+            payload.update(discarded_payload)
+            return
+
+        retain_until = max(
+            datetime.fromisoformat(str(window["ends_at"]))
+            for window in windows
+        ) + timedelta(days=MATCH_EVIDENCE_RETENTION_DAYS)
+        retained_path = evidence_path
+        if status == "candidate" and evidence_path.is_file():
+            # A hot-tier job can point at a proxy already archived on F:.
+            # Keep the retained proxy on the tier that owns the evidence;
+            # Path.replace cannot cross Windows volumes and the original
+            # video job location is not authoritative for this file.
+            evidence_root = job_path.parents[2]
+            resolved_evidence = evidence_path.resolve()
+            for storage_root in roots:
+                resolved_root = storage_root.resolve()
+                try:
+                    resolved_evidence.relative_to(resolved_root)
+                except ValueError:
+                    continue
+                evidence_root = resolved_root
+                break
+            retained_path = (
+                evidence_root
+                / "_match-evidence"
+                / "retained"
+                / started.date().isoformat()
+                / str(payload.get("camera_key") or "camera")
+                / evidence_path.name
+            )
+            retained_path.parent.mkdir(parents=True, exist_ok=True)
+            evidence_path.replace(retained_path)
+        retained_payload = update_segment_job(
+            job_path,
+            evidence_status="retained",
+            evidence_video_path=str(retained_path),
+            evidence_window_ids=[int(window["id"]) for window in windows],
+            evidence_delete_after=retain_until.isoformat(),
+            evidence_retained_at=now.isoformat(),
+            delete_after=(
+                retain_until.isoformat()
+                if status == "candidate_fallback"
+                else str(payload.get("delete_after") or "")
+            ),
+        )
+        self._index_match_evidence_job(job_path, retained_payload)
+        payload.update(retained_payload)
 
     def _batch_detection_pause_requested(self) -> bool:
         return (
@@ -5994,15 +6184,214 @@ class StationRuntime:
         local_now = business_time(
             observed_at or datetime.now(BUSINESS_TIME_ZONE)
         )
-        hour_text, minute_text = self.config_manager.config.night_batch_start_time.split(":")
+        config = self.config_manager.config
+        if config.capture_schedule_enabled and config.operation_mode(local_now) != "night":
+            return ""
+        hour_text, minute_text = config.night_batch_start_time.split(":")
         scheduled_minute = int(hour_text) * 60 + int(minute_text)
         current_minute = local_now.hour * 60 + local_now.minute
         if current_minute < scheduled_minute:
             return ""
         run_date = local_now.date().isoformat()
+        if self._automatic_batch_deferred_date == run_date:
+            return ""
         if self._automatic_batch_completed_date == run_date:
             return ""
         return run_date
+
+    def _finish_deferred_batch(self) -> None:
+        self._release_semantic_reference_gate()
+        self._flush_consumed_embedding_cache()
+        with self._state_lock:
+            self._automatic_batch_active = False
+            self._automatic_batch_run_date = ""
+            self._automatic_batch_finished_at = datetime.now(timezone.utc).isoformat()
+            self._manual_batch_active = False
+            self._manual_batch_status = "deferred"
+            self._batch_state = "deferred"
+            self._batch_current_crop_id = 0
+            self._batch_persistence_fence = None
+            self._detection_paused = False
+            self._automatic_batch_requested.clear()
+            self._manual_batch_requested.clear()
+            self._manual_batch_cancel_requested.clear()
+            self._manual_detection_ready.clear()
+            self._batch_defer_requested.clear()
+
+    def _get_embedding_cache(self) -> tuple[CropEmbeddingCache, str] | None:
+        config = self.config_manager.config
+        if not config.embedding_precompute_enabled or self._engine is None:
+            return None
+        if self._embedding_cache_model_key is None:
+            recognition = getattr(self._engine.app, "models", {}).get("recognition")
+            model_path = getattr(recognition, "model_file", None)
+            if not model_path:
+                model_path = getattr(getattr(recognition, "session", None), "_model_path", None)
+            if not model_path:
+                return None
+            self._embedding_cache_model_key = model_cache_key(
+                config.model_name, Path(model_path), self.store.db_path,
+            )
+        if self._embedding_cache is None:
+            directory = Path(config.embedding_cache_dir) if config.embedding_cache_dir else (
+                self.config_manager.data_dir / "embedding-cache"
+            )
+            self._embedding_cache = CropEmbeddingCache(directory)
+        return self._embedding_cache, self._embedding_cache_model_key
+
+    def _cached_crop_vectors(self, items: list[dict]) -> dict[int, np.ndarray]:
+        try:
+            cache_info = self._get_embedding_cache()
+            return cache_info[0].get_many(cache_info[1], items) if cache_info else {}
+        except Exception as exc:
+            # A disposable-cache failure must not block attendance or capture.
+            with self._state_lock:
+                self._embedding_precompute_status["last_error"] = str(exc)[:500]
+            return {}
+
+    def _recorded_jobs_waiting(self) -> bool:
+        return any(
+            list_segment_jobs(root, statuses={"pending"}, limit=1)
+            for root in self._recorded_storage_roots
+        )
+
+    def _idle_embedding_work_allowed(self) -> bool:
+        config = self.config_manager.config
+        return bool(
+            config.embedding_precompute_enabled
+            and config.recorded_detection_enabled
+            and not self._stop.is_set()
+            and not self._batch_detection_pause_requested()
+            and not self._batch_defer_requested.is_set()
+            and not self._recorded_jobs_waiting()
+        )
+
+    def _run_idle_embedding_batch(self) -> bool:
+        """Prepare vectors only from the recorded scheduler's idle branch.
+
+        No queue claims, comparisons, quality models or attendance writes occur
+        here. The same scheduler checks pending video jobs before each batch.
+        """
+        config = self.config_manager.config
+        if not config.embedding_precompute_enabled:
+            return False
+        now = time.monotonic()
+        if now < self._embedding_precompute_next_at:
+            return False
+        if now - self._embedding_idle_since < config.embedding_precompute_idle_seconds:
+            return False
+        if not self._idle_embedding_work_allowed():
+            with self._state_lock:
+                self._embedding_precompute_status["state"] = "waiting_detection"
+            return False
+        started = time.monotonic()
+        try:
+            if self._engine is None:
+                if not self.store.pending_embedding_batch(1):
+                    self._embedding_precompute_next_at = now + 5.0
+                    return False
+                with self._night_engine_lock:
+                    if self._engine is None:
+                        engine = FaceEngine(config)
+                        with self._gpu_lock:
+                            engine.load()
+                        self._engine = engine
+            cache_info = self._get_embedding_cache()
+            if cache_info is None:
+                raise RuntimeError("No se pudo identificar la version del modelo ArcFace.")
+            cache, model_key = cache_info
+            items = self.store.pending_embedding_batch(
+                int(config.night_embedding_batch_size), after=cache.cursor(model_key),
+            )
+            if not items:
+                # Revisit older timestamps too: late/recovered video jobs may
+                # insert crops behind the watermark. Never scan the full queue
+                # on each polling iteration.
+                cache.save_batch(model_key, [], cursor=("", 0))
+                self._embedding_precompute_next_at = now + 30.0
+                with self._state_lock:
+                    self._embedding_precompute_status["state"] = "waiting_crops"
+                return False
+            hits = cache.get_many(model_key, items)
+            candidates = []
+            for item in items:
+                if self._stop.is_set() or self._batch_detection_pause_requested():
+                    return False
+                if int(item["id"]) in hits:
+                    continue
+                source_key = crop_source_key(item)
+                if source_key is None:
+                    continue
+                image = cv2.imread(str(item["crop_path"]))
+                if image is None:
+                    continue
+                points = np.asarray(item.get("landmarks") or [], dtype=np.float32)
+                try:
+                    validate_insightface_landmarks(image, points)
+                except (LandmarkValidationError, ValueError):
+                    # Let the nocturnal fallback handle these. An idle worker
+                    # must not launch another detector or reject a crop.
+                    continue
+                candidates.append((item, image, points, source_key))
+            if not self._idle_embedding_work_allowed():
+                return False
+            entries = []
+            interrupted = False
+            if candidates:
+                with self._state_lock:
+                    self._embedding_precompute_status["state"] = "preparing"
+                try:
+                    with self._gpu_lock:
+                        embeddings = self._engine.embeddings_from_landmarks_batch(
+                            [entry[1] for entry in candidates],
+                            [entry[2] for entry in candidates],
+                        )
+                    if len(embeddings) != len(candidates):
+                        raise ValueError("ArcFace devolvio un lote incompleto.")
+                    entries = [(entry[0], embedding, entry[3])
+                               for entry, embedding in zip(candidates, embeddings)]
+                except (RuntimeError, ValueError):
+                    # Preserve individual compatibility with the existing
+                    # nocturnal path, yielding before every fallback call.
+                    for item, image, points, source_key in candidates:
+                        if not self._idle_embedding_work_allowed():
+                            interrupted = True
+                            break
+                        try:
+                            with self._gpu_lock:
+                                embedding = self._engine.embedding_from_landmarks(image, points)
+                            entries.append((item, embedding, source_key))
+                        except (RuntimeError, ValueError):
+                            continue
+            cursor = None if interrupted else (
+                str(items[-1]["captured_at"]), int(items[-1]["id"]),
+            )
+            saved = cache.save_batch(model_key, entries, cursor=cursor)
+            with self._state_lock:
+                self._embedding_precompute_status.update({
+                    "state": "waiting_detection" if interrupted else "ready",
+                    "prepared": self._embedding_precompute_status["prepared"] + saved,
+                    "last_batch_size": saved,
+                    "last_latency_ms": (time.monotonic() - started) * 1000,
+                    "last_error": "",
+                })
+            return True
+        except Exception as exc:
+            LOGGER.warning("Se aplaza la preparacion de vectores, sin detener las camaras: %s", exc)
+            self._embedding_precompute_next_at = time.monotonic() + 30.0
+            with self._state_lock:
+                self._embedding_precompute_status.update({"state": "error", "last_error": str(exc)[:500]})
+            return False
+
+    def _flush_consumed_embedding_cache(self) -> None:
+        if not self._embedding_cache_consumed_ids or self._embedding_cache is None:
+            return
+        identifiers = list(self._embedding_cache_consumed_ids)
+        try:
+            self._embedding_cache.delete_many(self._embedding_cache_model_key, identifiers)
+            del self._embedding_cache_consumed_ids[:len(identifiers)]
+        except Exception as exc:
+            LOGGER.warning("No se pudo limpiar la cache temporal de vectores: %s", exc)
 
     def _ensure_night_pipeline(self) -> None:
         with self._night_engine_lock:
@@ -6193,6 +6582,30 @@ class StationRuntime:
             self._automatic_batch_requested.clear()
             self._manual_detection_ready.clear()
         self.store.start_match_analysis(force=False)
+        if datetime.now(BUSINESS_TIME_ZONE).weekday() == CROP_CLEANUP_WEEKDAY:
+            self._start_unassigned_cleanup()
+
+    def _start_unassigned_cleanup(self) -> None:
+        with self._state_lock:
+            if self._unassigned_cleanup_thread and self._unassigned_cleanup_thread.is_alive():
+                return
+            self._unassigned_cleanup_thread = Thread(
+                target=self._run_unassigned_cleanup,
+                name="futsi-unassigned-retention",
+                daemon=True,
+            )
+            self._unassigned_cleanup_thread.start()
+
+    def _run_unassigned_cleanup(self) -> None:
+        try:
+            result = self.store.prune_expired_unassigned_crops(stop_event=self._stop)
+            self.store.set_runtime_state(
+                UNASSIGNED_RETENTION_STATE_KEY,
+                json.dumps(result, ensure_ascii=True),
+            )
+            LOGGER.info("Limpieza de recortes sin asignar: %s", result)
+        except Exception:
+            LOGGER.exception("No se pudieron limpiar los recortes sin asignar antiguos")
 
     def _capture_persistence_drained(self) -> bool:
         with self._state_lock:
@@ -6213,6 +6626,9 @@ class StationRuntime:
 
     def _batch_loop(self) -> None:
         while not self._stop.is_set():
+            if self._batch_defer_requested.is_set():
+                self._finish_deferred_batch()
+                continue
             manual_run = self._manual_batch_requested.is_set()
             automatic_run_date = ""
             if manual_run:
@@ -6249,8 +6665,17 @@ class StationRuntime:
                 with self._state_lock:
                     self._manual_batch_status = "loading"
             config = self.config_manager.config
+            roster_run_date = automatic_run_date or datetime.now(BUSINESS_TIME_ZONE).date().isoformat()
+            if self._night_roster_prepared_date != roster_run_date:
+                self._batch_state = "syncing_night_roster"
+                StationSynchronizer(self).refresh_for_night(roster_run_date)
             if (
                 not self._engine
+                or (
+                    config.embedding_precompute_enabled
+                    and config.quality_filter_enabled
+                    and self._quality_evaluator is None
+                )
                 or (
                     config.semantic_reference_filter_enabled
                     and self._semantic_reference_gate is None
@@ -6274,6 +6699,9 @@ class StationRuntime:
                             error=str(exc),
                         )
                     continue
+            if self._night_roster_prepared_date != roster_run_date:
+                self._refresh_reference_embeddings()
+                self._night_roster_prepared_date = roster_run_date
             if manual_run and self._manual_batch_cancel_requested.is_set():
                 self._finish_manual_batch("cancelled")
                 continue
@@ -6298,7 +6726,7 @@ class StationRuntime:
                 with self._state_lock:
                     self._manual_batch_status = "processing"
             for queued_item, image, detected, embedding_prepared in prepared_items:
-                if self._stop.is_set():
+                if self._stop.is_set() or self._batch_defer_requested.is_set():
                     break
                 if manual_run and self._manual_batch_cancel_requested.is_set():
                     break
@@ -6319,6 +6747,7 @@ class StationRuntime:
                     detected=detected,
                     embedding_prepared=embedding_prepared,
                 )
+            self._flush_consumed_embedding_cache()
 
     def _finish_empty_batch(
         self,
@@ -6371,9 +6800,43 @@ class StationRuntime:
             )
             self._finish_manual_batch(final_status)
         else:
+            self._run_automatic_age_review()
+            if self._stop.is_set() or self._batch_defer_requested.is_set():
+                return
             self._finish_automatic_batch(automatic_run_date)
 
-    def _run_evidence_maintenance(self) -> dict:
+    def _run_automatic_age_review(self) -> None:
+        config = self.config_manager.config
+        if not config.nightly_age_classification_enabled or self._stop.is_set():
+            return
+        self._batch_state = "classifying_ages"
+        command = [config.nightly_age_classifier_python, "-m", "face_station.app.age_runner",
+                   "--data-dir", str(self.store.data_dir), "--station-libraries", sysconfig.get_path("purelib")]
+        env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+               "PYTHONUTF8": "1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+        try:
+            with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[2], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW) as worker:
+                while True:
+                    try:
+                        output, _ = worker.communicate(timeout=1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if self._stop.is_set() or self._batch_defer_requested.is_set():
+                            worker.kill()
+                            worker.communicate()
+                            return
+                if worker.returncode != 0:
+                    raise RuntimeError(f"{worker.returncode}: {output.strip()[-700:]}")
+                LOGGER.info("%s", output.strip())
+        except Exception as exc:
+            LOGGER.exception("No se pudo ejecutar la clasificación nocturna de edades")
+            with self._state_lock:
+                self._automatic_batch_last_error = str(exc)
+                self._batch_failed += 1
+
+    def _run_evidence_maintenance(self, *, run_at: datetime | None = None) -> dict:
         config = self.config_manager.config
         started_at = datetime.now(timezone.utc).isoformat()
         with self._state_lock:
@@ -6387,19 +6850,27 @@ class StationRuntime:
             curation = self.store.curate_pending_daily_evidence(
                 limit=int(config.daily_evidence_limit),
             )
-            retention = self.store.prune_redundant_evidence(
-                safety_days=int(config.evidence_safety_days),
-            )
-            purge = self.store.purge_retention_quarantine()
+            legacy_attendance = self.store.compact_legacy_attendance_evidence()
             result = {
                 "status": "completed",
                 "started_at": started_at,
-                "finished_at": datetime.now(timezone.utc).isoformat(),
                 "last_error": "",
                 "curation": curation,
-                "retention": retention,
-                "purge": purge,
+                "legacy_attendance": legacy_attendance,
             }
+            local_now = business_time(run_at or datetime.now(BUSINESS_TIME_ZONE))
+            cleanup_date = local_now.date().isoformat()
+            if (
+                local_now.weekday() == CROP_CLEANUP_WEEKDAY
+                and self.store.runtime_state(WEEKLY_EVIDENCE_CLEANUP_STATE_KEY) != cleanup_date
+            ):
+                result["retention"] = self.store.prune_redundant_evidence(
+                    safety_days=int(config.evidence_safety_days),
+                    run_at=local_now,
+                )
+                result["purge"] = self.store.purge_retention_quarantine(run_at=local_now)
+                self.store.set_runtime_state(WEEKLY_EVIDENCE_CLEANUP_STATE_KEY, cleanup_date)
+            result["finished_at"] = datetime.now(timezone.utc).isoformat()
         except Exception as exc:
             result = {
                 "status": "failed",
@@ -6432,6 +6903,7 @@ class StationRuntime:
         direct_indexes: list[int] = []
         direct_images: list[np.ndarray] = []
         direct_landmarks: list[np.ndarray] = []
+        cached_vectors = self._cached_crop_vectors(queued_items)
         for item in queued_items:
             image = cv2.imread(str(item["crop_path"]))
             prepared.append({"item": item, "image": image, "detected": None})
@@ -6447,6 +6919,12 @@ class StationRuntime:
                         item,
                         image,
                     )
+                    continue
+                cached = cached_vectors.get(int(item["id"]))
+                if cached is not None:
+                    prepared[-1]["detected"] = self._queued_face_from_embedding(item, image, cached)
+                    with self._state_lock:
+                        self._embedding_precompute_status["cache_hits"] += 1
                     continue
                 direct_indexes.append(len(prepared) - 1)
                 direct_images.append(image)
@@ -6553,6 +7031,8 @@ class StationRuntime:
                     self._batch_legacy_writes += 1
             if result.get("result_kind") != "unassigned":
                 source_path.unlink(missing_ok=True)
+            if self._embedding_cache is not None:
+                self._embedding_cache_consumed_ids.append(int(item["id"]))
             with self._state_lock:
                 if result["status"] == "discarded":
                     self._batch_discarded += 1
@@ -6900,6 +7380,11 @@ class StationRuntime:
                 item["_landmark_rejection"] = ",".join(exc.reasons)
             else:
                 try:
+                    cached = self._cached_crop_vectors([item]).get(int(item["id"]))
+                    if cached is not None:
+                        with self._state_lock:
+                            self._embedding_precompute_status["cache_hits"] += 1
+                        return self._queued_face_from_embedding(item, image, cached)
                     with self._gpu_lock:
                         embedding = engine.embedding_from_landmarks(image, landmarks)
                     with self._state_lock:
@@ -6957,7 +7442,13 @@ class StationRuntime:
         if not config.station_token:
             self._reload_known_database()
             return
-        pending = [person for person in self.store.people_needing_embeddings() if person.get("photo_url")]
+        def is_local(person: dict) -> bool:
+            return str(person.get("reference_version") or "").startswith(LOCAL_STUDENT_REFERENCE_PREFIX)
+
+        pending = [
+            person for person in self.store.people_needing_embeddings()
+            if person.get("photo_url") or is_local(person)
+        ]
         self._update_reference_summary(pending=len(pending))
         with self._state_lock:
             self._reference_failed = 0
@@ -6967,8 +7458,16 @@ class StationRuntime:
             return
 
         def download(person: dict):
+            if is_local(person):
+                photo = Path(person["photo_path"]).resolve()
+                if photo.is_relative_to(self.store.references_dir.resolve()) and photo.is_file():
+                    return photo
+                raise ValueError("No se encontró la foto local registrada.")
             client = FutsiClient(config.api_url, config.station_token, config.reference_proxy_url)
-            return client.download_reference(person, self.store.references_dir)
+            try:
+                return client.download_reference(person, self.store.references_dir)
+            finally:
+                client.session.close()
 
         executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="futsi-reference")
         futures = {executor.submit(download, person): person for person in pending}

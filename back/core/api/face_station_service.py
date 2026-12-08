@@ -30,6 +30,7 @@ from core.models import (
     UserRole,
 )
 from core.services.face_insight import student_reference_path
+from core.services.match_schedule_template import site_match_schedule_template_payload
 
 
 ACTIVE_STUDENT_STATUSES = ["trial", "active", "paused", "injured"]
@@ -234,6 +235,9 @@ def bootstrap_payload(request, device) -> dict:
             "settings": device.settings,
         },
         "server_time": timezone.now().isoformat(),
+        "match_schedule_template": site_match_schedule_template_payload(
+            device.site
+        ),
         "people": [
             *[
                 serialize_station_person(request, device, "student", student)

@@ -29,7 +29,15 @@ class FutsiClient:
             return response
         except Exception as exc:
             self.online = False
-            self.last_error = str(exc)
+            detail = ""
+            if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                try:
+                    rejection = exc.response.json()
+                    if isinstance(rejection, dict):
+                        detail = str(rejection.get("detail") or "")[:1000]
+                except ValueError:
+                    pass
+            self.last_error = f"{exc}: {detail}" if detail else str(exc)
             raise
 
     def bootstrap(self) -> dict:
@@ -37,6 +45,13 @@ class FutsiClient:
 
     def heartbeat(self) -> dict:
         return self._request("POST", "/api/face-station/heartbeat/", json={}).json()
+
+    def update_match_schedule_template(self, items: list[dict]) -> dict:
+        return self._request(
+            "PUT",
+            "/api/face-station/match-schedule-template/",
+            json={"items": items},
+        ).json()
 
     def send_events(self, events: list[dict]) -> dict:
         return self._request("POST", "/api/face-station/events/batch/", json={"events": events}).json()
@@ -74,13 +89,24 @@ class FutsiClient:
 
     def download_reference(self, person: dict, target_dir: Path) -> Path:
         target_dir.mkdir(parents=True, exist_ok=True)
+        cached = str(person.get("photo_path") or "")
+        if cached:
+            path = Path(cached).resolve()
+            try:
+                path.relative_to(target_dir.resolve())
+            except ValueError:
+                pass
+            else:
+                if path.is_file():
+                    return path
         safe_key = re.sub(r"[^a-zA-Z0-9_.-]", "_", person["person_key"])
         target = target_dir / f"{safe_key}.jpg"
         photo_url = str(person["photo_url"])
         if photo_url.startswith("http://") or photo_url.startswith("https://"):
             parsed = urlparse(photo_url)
             photo_url = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-        if self.reference_proxy_url:
+        storage_proxy_supported = ":r2://" not in str(person.get("reference_version") or "")
+        if self.reference_proxy_url and storage_proxy_supported:
             person_type = person.get("type") or person.get("person_type")
             person_id = person.get("id") or person.get("remote_id")
             try:
@@ -93,9 +119,14 @@ class FutsiClient:
                 self.online = True
                 self.last_error = ""
             except requests.RequestException as proxy_error:
-                self.online = False
-                self.last_error = str(proxy_error)
-                raise
+                if isinstance(proxy_error, requests.HTTPError) and proxy_error.response is not None and proxy_error.response.status_code == 404:
+                    # The storage proxy only supports storage-backed portraits.
+                    # Imported media files are served by the authenticated API.
+                    response = self._request("GET", photo_url)
+                else:
+                    self.online = False
+                    self.last_error = str(proxy_error)
+                    raise
         else:
             response = self._request("GET", photo_url)
         temp = target.with_suffix(".tmp")

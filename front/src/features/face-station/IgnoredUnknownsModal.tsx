@@ -166,9 +166,8 @@ export function IgnoredUnknownsModal({
           ) : null}
         </div>
 
-        <footer className="flex items-center justify-between gap-3 border-t border-zinc-200 bg-white px-5 py-4">
+        <footer className="border-t border-zinc-200 bg-white px-5 py-4">
           <p className="text-[10px] text-zinc-500">Restaurar vuelve a mostrar toda su asistencia conservada.</p>
-          <Button disabled={Boolean(restoringId)} onClick={onClose} type="button">Cerrar</Button>
         </footer>
       </section>
     </div>

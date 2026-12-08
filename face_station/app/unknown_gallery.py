@@ -13,6 +13,7 @@ _EPSILON = 1e-12
 UNKNOWN_REFERENCE_LIMIT = 12
 UNKNOWN_DUPLICATE_THRESHOLD = 0.97
 UNKNOWN_COHERENCE_THRESHOLD = 0.50
+UNKNOWN_MATCHER_VERSION = "vectorized-gallery-v1"
 
 
 def _validate_threshold(value: float, name: str) -> float:
@@ -249,6 +250,10 @@ class PreparedUnknownGallery:
     _score_matrix: np.ndarray
     _gallery_offsets: tuple[tuple[int, int], ...]
     _coherent_pairs: tuple[tuple[tuple[int, int], ...], ...]
+    _reference_indexes: np.ndarray
+    _reference_mask: np.ndarray
+    _gallery_sizes: np.ndarray
+    _identity_order: np.ndarray
     coherence_threshold: float
 
     @property
@@ -262,6 +267,31 @@ class PreparedUnknownGallery:
     @property
     def embedding_dimension(self) -> int:
         return int(self._score_matrix.shape[1])
+
+
+def _prepare_vectorized_offsets(
+    subject_ids: Sequence[str],
+    gallery_offsets: Sequence[tuple[int, int]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compile bounded reference gathers once, not for every observed face."""
+    offsets = np.asarray(gallery_offsets, dtype=np.intp).reshape(-1, 2)
+    sizes = offsets[:, 1] - offsets[:, 0]
+    width = max(2, int(sizes.max()) if len(sizes) else 2)
+    columns = np.arange(width, dtype=np.intp)
+    mask = columns[None, :] < sizes[:, None]
+    # Empty/padded positions point to a valid centroid, then are masked out.
+    # In particular, centroid-only identities never index beyond score_matrix.
+    indexes = np.where(mask, offsets[:, :1] + columns, 0)
+    order = np.asarray(
+        sorted(range(len(subject_ids)), key=lambda index: subject_ids[index]),
+        dtype=np.intp,
+    )
+    return (
+        _immutable_array(indexes),
+        _immutable_array(mask),
+        _immutable_array(sizes),
+        _immutable_array(order),
+    )
 
 
 def _empty_match_metadata(reason: str) -> dict:
@@ -512,6 +542,7 @@ def prepare_unknown_gallery(
             "identity_rows y centroid_matrix deben tener la misma longitud."
         )
     if not identities:
+        indexes, mask, sizes, order = _prepare_vectorized_offsets((), ())
         return PreparedUnknownGallery(
             _identity_rows=(),
             _subject_ids=(),
@@ -520,6 +551,10 @@ def prepare_unknown_gallery(
             ),
             _gallery_offsets=(),
             _coherent_pairs=(),
+            _reference_indexes=indexes,
+            _reference_mask=mask,
+            _gallery_sizes=sizes,
+            _identity_order=order,
             coherence_threshold=coherence_threshold,
         )
 
@@ -604,6 +639,7 @@ def prepare_unknown_gallery(
     else:
         score_matrix = centroids
 
+    indexes, mask, sizes, order = _prepare_vectorized_offsets(subject_ids, gallery_offsets)
     return PreparedUnknownGallery(
         _identity_rows=tuple(
             MappingProxyType(dict(row))
@@ -613,6 +649,10 @@ def prepare_unknown_gallery(
         _score_matrix=_immutable_array(score_matrix),
         _gallery_offsets=tuple(gallery_offsets),
         _coherent_pairs=tuple(coherent_pairs),
+        _reference_indexes=indexes,
+        _reference_mask=mask,
+        _gallery_sizes=sizes,
+        _identity_order=order,
         coherence_threshold=coherence_threshold,
     )
 
@@ -624,163 +664,117 @@ def match_prepared_unknown_gallery(
     confirmation_threshold,
     min_margin,
 ) -> tuple[dict | None, float, dict]:
-    """Match one crop with only one dot-product pass and score aggregation."""
-
+    """Score every reference with vectorized aggregation and exact legacy rules."""
     if not isinstance(prepared_gallery, PreparedUnknownGallery):
         raise TypeError("prepared_gallery debe ser PreparedUnknownGallery.")
     query = _normalized_vector(embedding, "embedding")
     threshold = _validate_threshold(threshold, "threshold")
     confirmation_threshold = _validate_threshold(
-        confirmation_threshold,
-        "confirmation_threshold",
+        confirmation_threshold, "confirmation_threshold",
     )
     safe_margin = float(min_margin)
     if not 0.0 <= safe_margin <= 2.0:
         raise ValueError("min_margin debe estar entre 0 y 2.")
-    if prepared_gallery.identity_count == 0:
+    count = prepared_gallery.identity_count
+    if not count:
         return None, 0.0, _empty_match_metadata("empty_database")
     if len(query) != prepared_gallery.embedding_dimension:
         raise ValueError(
-            "embedding debe tener dimension "
-            f"{prepared_gallery.embedding_dimension}, no {len(query)}."
+            f"embedding debe tener dimension {prepared_gallery.embedding_dimension}, no {len(query)}."
         )
 
+    # Keep the same float32 matrix product. Convert scores BEFORE arithmetic
+    # and thresholds, reproducing float(score) in the previous scalar matcher.
+    # This preserves decisions even at exact threshold/margin boundaries.
     all_scores = prepared_gallery._score_matrix @ query
-    identity_scores = []
-    eligible_flags = []
-    reasons = []
-    gallery_sizes = []
-    support_counts = []
-    best_reference_scores = []
-    second_reference_scores = []
+    centroid_scores = all_scores[:count].astype(np.float64)
+    reference_scores = all_scores[prepared_gallery._reference_indexes].astype(np.float64)
+    reference_scores[~prepared_gallery._reference_mask] = -np.inf
+    top_two = np.partition(
+        reference_scores, reference_scores.shape[1] - 2, axis=1,
+    )[:, -2:]
+    best = np.max(top_two, axis=1)
+    second = np.min(top_two, axis=1)
+    sizes = prepared_gallery._gallery_sizes
+    single = sizes <= 1
+    best[sizes == 0] = centroid_scores[sizes == 0]
+    scores = np.maximum(centroid_scores, best)
+    multi = ~single
+    scores[multi] = (
+        best[multi] + second[multi] + centroid_scores[multi]
+    ) / 3.0
+    eligible = single & (scores >= threshold)
+    support = single.astype(np.intp)
+    reasons = np.full(count, "below_threshold", dtype=object)
+    reasons[multi] = "insufficient_confirmation"
 
-    for identity_index, (gallery_start, gallery_end) in enumerate(
-        prepared_gallery._gallery_offsets
-    ):
-        centroid_score = float(all_scores[identity_index])
-        gallery_scores = all_scores[gallery_start:gallery_end]
-        gallery_size = len(gallery_scores)
-        best_reference_score = (
-            float(np.max(gallery_scores)) if gallery_size else centroid_score
-        )
-        second_reference_score = None
-        support_count = 1 if gallery_size <= 1 else 0
-        eligible = False
-        reason = "below_threshold"
-
-        if gallery_size <= 1:
-            identity_score = max(centroid_score, best_reference_score)
-            eligible = identity_score >= threshold
-        else:
-            sorted_reference_scores = sorted(
-                (float(value) for value in gallery_scores),
-                reverse=True,
+    # Two confirming references cannot exist if the second-highest score is
+    # below confirmation. This excludes Python work, NOT reference evidence:
+    # all vectors and every identity/runner-up still contribute to the result.
+    plausible = np.flatnonzero(multi & (second >= confirmation_threshold))
+    for identity_index in plausible:
+        best_pair = None
+        for first, other in prepared_gallery._coherent_pairs[int(identity_index)]:
+            first_score = float(all_scores[first])
+            other_score = float(all_scores[other])
+            if (
+                first_score < confirmation_threshold
+                or other_score < confirmation_threshold
+            ):
+                continue
+            pair = (
+                (first_score + other_score) / 2.0,
+                max(first_score, other_score),
+                min(first_score, other_score),
+                first,
+                other,
             )
-            provisional_second = sorted_reference_scores[1]
-            identity_score = (
-                best_reference_score + provisional_second + centroid_score
+            if best_pair is None or pair > best_pair:
+                best_pair = pair
+        if best_pair is not None:
+            best[identity_index], second[identity_index] = best_pair[1:3]
+            support[identity_index] = np.count_nonzero(
+                reference_scores[identity_index] >= confirmation_threshold
+            )
+            scores[identity_index] = (
+                best_pair[1] + best_pair[2] + float(centroid_scores[identity_index])
             ) / 3.0
-            best_pair = None
-            for first, second in prepared_gallery._coherent_pairs[identity_index]:
-                first_score = float(all_scores[first])
-                second_score = float(all_scores[second])
-                if (
-                    first_score < confirmation_threshold
-                    or second_score < confirmation_threshold
-                ):
-                    continue
-                candidate_pair = (
-                    (first_score + second_score) / 2.0,
-                    max(first_score, second_score),
-                    min(first_score, second_score),
-                    first,
-                    second,
-                )
-                if best_pair is None or candidate_pair > best_pair:
-                    best_pair = candidate_pair
+            eligible[identity_index] = scores[identity_index] >= threshold
+            reasons[identity_index] = "below_threshold"
 
-            if best_pair is not None:
-                best_reference_score = best_pair[1]
-                second_reference_score = best_pair[2]
-                support_count = sum(
-                    1
-                    for score in gallery_scores
-                    if float(score) >= confirmation_threshold
-                )
-                identity_score = (
-                    best_reference_score
-                    + second_reference_score
-                    + centroid_score
-                ) / 3.0
-                eligible = identity_score >= threshold
-            else:
-                second_reference_score = provisional_second
-                reason = "insufficient_confirmation"
-
-        identity_scores.append(float(identity_score))
-        eligible_flags.append(bool(eligible))
-        reasons.append(reason)
-        gallery_sizes.append(int(gallery_size or 1))
-        support_counts.append(int(support_count))
-        best_reference_scores.append(float(best_reference_score))
-        second_reference_scores.append(
-            float(second_reference_score)
-            if second_reference_score is not None
-            else None
-        )
-
-    candidate_indexes = range(prepared_gallery.identity_count)
-    eligible_indexes = [
-        index for index in candidate_indexes if eligible_flags[index]
-    ]
-    examined_pool = (
-        eligible_indexes
-        if eligible_indexes
-        else range(prepared_gallery.identity_count)
-    )
-    examined_index = min(
-        examined_pool,
-        key=lambda index: (
-            -identity_scores[index],
-            prepared_gallery._subject_ids[index],
-        ),
-    )
-    runner_scores = [
-        identity_scores[index]
-        for index in range(prepared_gallery.identity_count)
-        if index != examined_index
-    ]
-    runner_up_score = max(runner_scores) if runner_scores else -1.0
-    margin = float(identity_scores[examined_index] - runner_up_score)
-
+    any_eligible = bool(eligible.any())
+    pool = prepared_gallery._identity_order
+    if any_eligible:
+        pool = pool[eligible[pool]]
+    # Stable subject-ID tie breaking, identical to the previous min(key=...).
+    examined = int(pool[np.argmax(scores[pool])])
+    runner_scores = np.delete(scores, examined)
+    runner = float(runner_scores.max()) if len(runner_scores) else -1.0
+    score = float(scores[examined])
+    margin = score - runner
     metadata = {
         "matched": False,
-        "reason": reasons[examined_index],
-        "subject_id": prepared_gallery._subject_ids[examined_index],
-        "gallery_size": gallery_sizes[examined_index],
-        "support_count": support_counts[examined_index],
-        "best_reference_score": best_reference_scores[examined_index],
-        "second_reference_score": second_reference_scores[examined_index],
-        "centroid_score": float(all_scores[examined_index]),
-        "runner_up_score": (
-            float(runner_up_score) if runner_scores else None
+        "reason": str(reasons[examined]),
+        "subject_id": prepared_gallery._subject_ids[examined],
+        "gallery_size": int(sizes[examined] or 1),
+        "support_count": int(support[examined]),
+        "best_reference_score": float(best[examined]),
+        "second_reference_score": (
+            float(second[examined]) if sizes[examined] > 1 else None
         ),
+        "centroid_score": float(centroid_scores[examined]),
+        "runner_up_score": runner if len(runner_scores) else None,
         "margin": margin,
-        "candidate_count": prepared_gallery.identity_count,
+        "candidate_count": count,
     }
-    if not eligible_indexes:
-        return None, identity_scores[examined_index], metadata
+    if not any_eligible:
+        return None, score, metadata
     if margin < safe_margin:
         metadata["reason"] = "ambiguous_margin"
-        return None, identity_scores[examined_index], metadata
-
+        return None, score, metadata
     metadata["matched"] = True
     metadata["reason"] = "matched"
-    return (
-        dict(prepared_gallery._identity_rows[examined_index]),
-        identity_scores[examined_index],
-        metadata,
-    )
+    return dict(prepared_gallery._identity_rows[examined]), score, metadata
 
 
 def match_unknown_gallery(
