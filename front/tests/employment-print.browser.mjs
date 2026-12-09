@@ -31,6 +31,11 @@ try{for(const width of [320,390,1440]){
  const popupPromise=page.waitForEvent('popup');await print.click();const popup=await popupPromise;
  await popup.getByText('FIN DE RESPUESTA',{exact:false}).waitFor();
  await popup.waitForFunction(()=>{const img=document.querySelector('img.watermark');return img?.complete && img.naturalWidth>0;});
+ const history=popup.locator('.employment-history');
+ assert.deepEqual(await history.locator('thead th').allTextContents(),['Información','Actual o último empleo','Empleo anterior 01','Empleo anterior 02','Empleo anterior 03']);
+ assert.equal(await history.locator('tbody tr').count(),11);
+ assert.deepEqual(await history.getByRole('row').filter({hasText:'Nombre de la compañía'}).locator('td').allTextContents(),[1,2,3,4].map(i=>fields[`empleo_${i}_compania`]));
+ assert(await popup.getByRole('heading',{name:'¿En cuál de sus empleos permaneció más tiempo?'}).isVisible());
  assert.equal(await popup.locator('.field').count(),Object.keys(fields).length);assert.equal(await popup.locator('img').count(),1);assert(await popup.getByText('<img src=x onerror=alert(1)> Excel',{exact:false}).count());
  if(width===1440){const pdf=await popup.pdf({path:'C:/Users/daniel/Documents/marco/mexprod/tmp/employment-print-qa.pdf',format:'Letter',printBackground:true,preferCSSPageSize:true});const {getDocument}=await import('pdfjs-dist/legacy/build/pdf.mjs');const document=await getDocument({data:new Uint8Array(pdf),useSystemFonts:true}).promise;let extracted='';for(let i=1;i<=document.numPages;i++)extracted+=(await (await document.getPage(i)).getTextContent()).items.map(item=>item.str||'').join(' ')+' ';assert(extracted.includes('FIN DE RESPUESTA'));assert(extracted.includes('FIN SEGUNDA RESPUESTA'));for(let i=1;i<=80;i++)if(i!==42&&i!==43&&i!==31)assert(extracted.includes(`Respuesta ficticia ${i}`));}
  await context.close();
