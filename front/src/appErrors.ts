@@ -20,13 +20,24 @@ function area() {
 export function reportBrowserError(error: unknown, event: EventKind) {
   if (!import.meta.env.PROD || !(error instanceof Error) || error instanceof ApiError || !navigator.onLine) return;
   if (!errorNames.has(error.name) || (error.name === "TypeError" && expectedNetworkError.test(error.message))) return;
+  // Send only a built bundle identifier and coordinates, never the stack or message.
+  const location = error.stack?.match(/\/assets\/([A-Za-z0-9_-]{1,100}-[A-Za-z0-9_-]{8,32}\.js:\d{1,8}:\d{1,8})(?=[\s)]|$)/)?.[1] ?? "";
+  sendFailure(event, error.name, location);
+}
+
+export type ScannerFailure = "ScanTimeout" |
+  "ScanDisconnected" | "DeviceError" | "ImageTransfer" | "InvalidImage" | "ImageProcessing";
+
+export function reportScannerFailure(kind: ScannerFailure) {
+  if (import.meta.env.PROD && navigator.onLine) sendFailure("scanner", kind, "");
+}
+
+function sendFailure(event: EventKind | "scanner", kind: string, location: string) {
   try {
     const token = localStorage.getItem("futsi_token");
     if (!token) return;
-    // Send only a built bundle identifier and coordinates, never the stack or message.
-    const location = error.stack?.match(/\/assets\/([A-Za-z0-9_-]{1,100}-[A-Za-z0-9_-]{8,32}\.js:\d{1,8}:\d{1,8})(?=[\s)]|$)/)?.[1] ?? "";
     const section = area();
-    const key = JSON.stringify([section, error.name, location]);
+    const key = JSON.stringify([section, event, kind, location]);
     const now = Date.now();
     for (const [entry, time] of seen) if (now - time >= 60_000) seen.delete(entry);
     if (seen.has(key) || seen.size >= 10) return;
@@ -34,7 +45,7 @@ export function reportBrowserError(error: unknown, event: EventKind) {
     void fetch(`${API_URL}/app-errors/`, {
       method: "POST", keepalive: true,
       headers: { Authorization: `Token ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ area: section, event, kind: error.name, location }),
+      body: JSON.stringify({ area: section, event, kind, location }),
     }).catch(() => undefined);
   } catch {
     // Reporting must never interfere with the app.

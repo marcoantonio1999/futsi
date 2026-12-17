@@ -24,6 +24,15 @@ class BrowserErrorInput(serializers.Serializer):
     )
 
 
+class ScannerErrorInput(serializers.Serializer):
+    area = serializers.ChoiceField(choices=("inscripciones", "inscripcion-publica"))
+    event = serializers.ChoiceField(choices=("scanner",))
+    kind = serializers.ChoiceField(choices=(
+        "ScanTimeout", "ScanDisconnected",
+        "DeviceError", "ImageTransfer", "InvalidImage", "ImageProcessing",
+    ))
+
+
 class BrowserErrorThrottle(UserRateThrottle):
     scope = "browser_app_error"
     rate = "20/hour"
@@ -37,7 +46,8 @@ class BrowserErrorView(APIView):
     def post(self, request):
         if len(request.body) > 1024:
             raise ParseError("Reporte inválido.")
-        serializer = BrowserErrorInput(data=request.data)
+        scanner = isinstance(request.data, dict) and request.data.get("event") == "scanner"
+        serializer = (ScannerErrorInput if scanner else BrowserErrorInput)(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         record_app_error("browser", data["area"], f'{data["event"]}:{data["kind"]}', data.get("location", ""))

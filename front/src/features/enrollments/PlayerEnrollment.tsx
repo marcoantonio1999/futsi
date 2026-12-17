@@ -1,3 +1,4 @@
+import { reportScannerFailure, type ScannerFailure } from "../../appErrors";
 import { DocumentZoom } from './DocumentZoom';
 import { Signature } from './EnrollmentSignaturePad';
 import { EnrollmentPermits } from './EnrollmentPermits';
@@ -76,6 +77,7 @@ function Upload({ label, photo = false, scanner = false, cropAttachment = false,
   const upload = useRef<HTMLInputElement>(null);
   const scanRequest = useRef<AbortController | null>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
+  const [scanHint, setScanHint] = useState("");
   const [scanning, setScanning] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
   const [name, setName] = useState(""), [preview, setPreview] = useState("");
@@ -107,7 +109,12 @@ function Upload({ label, photo = false, scanner = false, cropAttachment = false,
       const url = prepared?.type.startsWith("image/") ? URL.createObjectURL(prepared) : "";
       previewRef.current = url; setPreview(url);
       setName(prepared ? `${prepared.name} · ${(prepared.size / 1_000_000).toFixed(2)} MB${prepared !== file ? " · comprimida" : ""}` : ""); onChange(prepared);
-    } catch (reason) { if (version === selection.current) setUploadError(reason instanceof Error ? reason.message : "No se pudo procesar la foto."); }
+    } catch (reason) {
+      if (version === selection.current) {
+        if (scanned) reportScannerFailure("ImageProcessing");
+        setUploadError(reason instanceof Error ? reason.message : "No se pudo procesar la foto.");
+      }
+    }
     finally { if (version === selection.current) { setProcessing(false); onProcessing?.(false); } }
   }
   async function scanDocument() {
@@ -115,28 +122,46 @@ function Upload({ label, photo = false, scanner = false, cropAttachment = false,
     const request = new AbortController();
     scanRequest.current = request;
     setUploadError(""); setScanning(true); onProcessing?.(true);
+    let failure: ScannerFailure = "ScanDisconnected";
+    let hintTimer: number | undefined;
+    let signal = request.signal;
     try {
+      setScanHint("Revisa la ventana del escáner en Windows.");
+      hintTimer = window.setTimeout(() => {
+        if (scanRequest.current === request) setScanHint("Si no ves la ventana del escáner, búscala con Alt + Tab. También puedes cancelar y adjuntar la imagen.");
+      }, 15000);
+      signal = AbortSignal.any([request.signal, AbortSignal.timeout(180000)]);
       const response = await fetch("http://127.0.0.1:47631/scan", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(180000)]),
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", signal,
       });
-      if (response.status === 409) throw new Error("El escaneo fue cancelado.");
-      if (!response.ok || !response.headers.get("content-type")?.startsWith("image/jpeg")) throw new Error("No se pudo escanear. Revisa la conexión y el controlador del escáner.");
+      window.clearTimeout(hintTimer);
+      if (request.signal.aborted) return;
+      if (response.status === 409) { setUploadError("El escaneo fue cancelado."); return; }
+      if (!response.ok) { failure = "DeviceError"; throw new Error(); }
+      if (!response.headers.get("content-type")?.startsWith("image/jpeg")) { failure = "InvalidImage"; throw new Error(); }
+      failure = "ImageTransfer";
+      setScanHint("Recibiendo la imagen…");
       const blob = await response.blob();
       if (request.signal.aborted) return;
-      if (!blob.size || blob.size > ENROLLMENT_FILE_MAX_BYTES) throw new Error("La imagen escaneada no es válida.");
+      if (!blob.size || blob.size > ENROLLMENT_FILE_MAX_BYTES) { failure = "InvalidImage"; throw new Error(); }
       scanRequest.current = null;
       setScanning(false);
       await select(new File([blob], photo ? "foto-escaneada.jpg" : "documento-escaneado.jpg", {type: "image/jpeg"}), true);
       setZoomOpen(true);
-    } catch (reason) {
+    } catch {
       if (request.signal.aborted) return;
-      if (reason instanceof DOMException && reason.name === "TimeoutError") {
-        setUploadError("El escáner tardó demasiado. Cierra la ventana del escáner y usa Adjuntar o Tomar foto para continuar.");
-      } else {
-        setUploadError(reason instanceof TypeError ? "No se pudo conectar. Abre el conector de escáner y permite el acceso local en el navegador, o usa Adjuntar." : reason instanceof Error ? reason.message : "No se pudo escanear.");
-      }
+      if (signal.aborted && failure === "ScanDisconnected") failure = "ScanTimeout";
+      reportScannerFailure(failure);
+      const messages = {
+        ScanTimeout: "El escáner no entregó la imagen en 3 minutos. Cierra la ventana de escaneo de Windows.",
+        ScanDisconnected: "No se pudo comunicar con el escáner. Abre el conector de Windows y permite el acceso local en el navegador.",
+        DeviceError: "El conector no pudo escanear. Revisa el equipo y su controlador.",
+        ImageTransfer: "Se interrumpió la recepción de la imagen.",
+        InvalidImage: "La imagen escaneada no es válida.",
+      };
+      setUploadError(messages[failure] + " Puedes usar Adjuntar o Tomar foto. (" + failure + ")");
     } finally {
+      window.clearTimeout(hintTimer);
       if (scanRequest.current === request) {
         scanRequest.current = null;
         setScanning(false);
@@ -175,6 +200,7 @@ function Upload({ label, photo = false, scanner = false, cropAttachment = false,
       }} />
     {cameraOpen && <CameraCapture selfie={photo} onClose={() => setCameraOpen(false)}
       onCapture={file => { cancelScan(); void select(file); setCameraOpen(false); }} />}
+    {scanning && <small role="status">{scanHint}</small>}
     {processing && <small role="status">Comprimiendo foto…</small>}
     {uploadError && <p className="error" role="alert">{uploadError}</p>}
     {scanner && <p><small>En Windows, abre el conector de escáner y selecciona la Brother; el recorte se hará automáticamente. <a href="https://github.com/marcoantonio1999/futsi/releases/download/conector-escaner-v1.0.0/Conector-escaner-Inscripciones.zip">Descargar conector para Windows</a></small></p>}
