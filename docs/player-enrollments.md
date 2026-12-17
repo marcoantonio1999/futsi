@@ -122,7 +122,7 @@ El enlace puede compartirse por WhatsApp o copiarse. El formulario público cons
 
 La migración conserva inscripciones y documentos existentes, vinculando nombres anteriores solamente cuando hay una coincidencia única entre torneo y equipo. Los enlaces antiguos sin asignación inequívoca requieren uno nuevo; no se inventa un equipo ni se mezclan homónimos. La columna histórica de categoría permanece sin solicitarse ni exponerse, para no destruir datos anteriores.
 
-Adultos: INE frente y reverso, pasaporte, cartilla, licencia de conducir o forma migratoria (FM1 o FM2). Para menores se requieren el documento y la foto del menor, el teléfono de contacto y el nombre y la firma del tutor. El frente del INE del tutor es opcional. La fecha de nacimiento determina los requisitos tanto en la pantalla como en el servidor.
+Adultos: INE frente y reverso, pasaporte, cartilla, licencia de conducir o forma migratoria (FM1 o FM2). Para menores se requieren el documento y la foto del menor. El teléfono, el nombre del tutor, su firma y el frente de su INE son opcionales. La fecha de nacimiento determina los requisitos tanto en la pantalla como en el servidor.
 
 El historial muestra una cédula de dos columnas con fotos y nombres, agrupada por equipo y torneo. Permite buscar, paginar, elegir fecha y jornada de impresión y abrir la hoja firmada del jugador. La impresión incluye únicamente los registros de la página mostrada; no oculta esta limitación. El botón Imprimir / guardar PDF usa la impresión del navegador.
 
@@ -210,7 +210,7 @@ Verificación: 16 pruebas de API, filtros en 320/390/1440 px y regresión de fot
 
 En inscripciones por enlace y ventanilla, la documentación del jugador menor se solicita en un solo campo Documento del menor, que admite foto o PDF. Ya no se requieren por separado credencial y CURP. Se reutiliza la referencia interna minor_credential para conservar compatibilidad con archivos existentes; no se elimina ningún documento histórico. La validación y las hojas de inscripción usan el mismo nombre y requisito.
 
-El menor no firma su inscripción: solo se solicita, guarda y presenta la firma del padre o tutor. El INE del tutor se guarda únicamente si se adjunta. El registro y la validación pueden completarse sin él. Para adultos se mantienen la firma del jugador y la alternativa CURP. La carga directa R2 tolera el CURP adicional de un formulario abierto antes del despliegue, comprobando sus recibos firmados como cualquier otro adjunto.
+El menor no firma su inscripción: la firma del padre o tutor se guarda y presenta solo si se proporciona. El INE del tutor se guarda únicamente si se adjunta. El registro y la validación pueden completarse sin él. Para adultos se mantienen la firma del jugador y la alternativa CURP. La carga directa R2 tolera el CURP adicional de un formulario abierto antes del despliegue, comprobando sus recibos firmados como cualquier otro adjunto.
 
 Sin migración. Verificado con pruebas de inscripción, R2, validación y navegador en 320/390/1440 px; se confirmó emisión con cinco adjuntos del menor y sin firma infantil. No se hicieron registros reales para probar.
 

@@ -284,10 +284,11 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
   invitation: string; embedded?: boolean; staffToken?: string; onCompleted?: (completed: boolean) => void; onBusyChange?: (busy: boolean) => void;
 }) {
   const [step, setStep] = useState(embedded ? 1 : 0), [accepted, setAccepted] = useState(false);
-  const [birthDate, setBirthDate] = useState(""), minor = under18(birthDate);
+  const [birthDate, setBirthDate] = useState("");
   const [identity, setIdentity] = useState("unknown");
   const [minorMode, setMinorMode] = useState(false);
   const [extracted, setExtracted] = useState({given_names: "", paternal_surname: "", maternal_surname: ""});
+  const minor = minorMode || under18(birthDate);
   const [minorRead, setMinorRead] = useState(false);
   const [readBusy, setReadBusy] = useState(false);
   const identityRead = useRef<AbortController | null>(null);
@@ -295,7 +296,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
   const [documentAge, setDocumentAge] = useState("");
   const [extractedCurp, setExtractedCurp] = useState("");
   const [paperData, setPaperData] = useState<PaperEnrollment | null>(null);
-  const paperFlow = !minor && !minorMode;
+  const paperFlow = !minor;
   function cancelIdentityRead() {
     if (!identityRead.current) return;
     identityRead.current.abort();
@@ -337,7 +338,9 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
         maternal_surname: result.maternal_surname?.trim() || "",
       };
       setExtracted(names);
-      if (result.birth_date && (!minorMode || !birthDateError(result.birth_date, maxDate))) setBirthDate(result.birth_date);
+      if (minorMode) {
+        setBirthDate(!birthDateError(result.birth_date || "", maxDate) && under18(result.birth_date) ? result.birth_date : "");
+      } else if (result.birth_date) setBirthDate(result.birth_date);
       setDocumentAge(result.age || "");
       setExtractedCurp(result.curp || "");
       if (minorMode) {
@@ -423,20 +426,22 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
       cancelIdentityRead();
       setMinorRead(false);
       setExtracted({given_names: "", paternal_surname: "", maternal_surname: ""}); setDocumentAge(""); setExtractedCurp("");
-      if (kind === "ine_front") { setBirthDate(""); setIdentity("unknown"); }
+      setBirthDate("");
+      if (kind === "ine_front") setIdentity("unknown");
     }
     if (file && file.size <= ENROLLMENT_FILE_MAX_BYTES) clearIssue(kind);
   }
   const kind = minor ? "minor" : identity;
-  const documentKinds = (minorMode || minor) ? ["minor_credential", "guardian_ine_front"] : ["ine_front"];
+  const documentKinds = minor ? ["minor_credential", "guardian_ine_front"] : ["ine_front"];
   const signatureKind = minor ? 'guardian_signature' : 'player_signature';
   const documentsToSubmit = documentKinds.filter(item => item !== "guardian_ine_front" || files[item]);
-  const uploadKinds = paperFlow ? ["player_photo", ...documentsToSubmit] : ["player_photo", signatureKind, ...documentsToSubmit];
+  const uploadKinds = ["player_photo", ...documentsToSubmit];
+  if (!paperFlow && files[signatureKind]) uploadKinds.push(signatureKind);
   function navigate(next: number) { cancelIdentityRead(); setError(""); setFieldErrors({}); setStep(next); if (content.current) content.current.scrollTop = 0; }
   function identityErrors() {
     const issues = documentErrors(documentsToSubmit, files, labels);
     if (!minorMode && identity === "unknown") return {ine_front: "Selecciona el tipo de documento o vuelve a procesarlo.", ...issues};
-    const dateError = birthDateError(birthDate, maxDate) || (minorMode && birthDate && !minor ? "Para un adulto selecciona Registrar adulto." : "");
+    const dateError = birthDateError(birthDate, maxDate) || (minorMode && birthDate && !under18(birthDate) ? "Para un adulto selecciona Registrar adulto." : "");
     return dateError ? { birth_date: dateError, ...issues } : issues;
   }
   const needsMinorRead = step === 1 && minorMode && !minorRead;
@@ -449,7 +454,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
       void readIdentity();
       return;
     }
-    const issues = identityErrors();
+    const issues = documentErrors(documentsToSubmit, files, labels);
     if (Object.keys(issues).length) { showIssues(issues); return; }
     navigate(2);
   }
@@ -462,12 +467,10 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
     setError("");
     const formElement = event.currentTarget;
     const identityIssues = identityErrors();
-    if (Object.keys(identityIssues).length) { showIssues(identityIssues, !minorMode && identityIssues.birth_date && Object.keys(identityIssues).length === 1 ? 2 : 1); return; }
+    if (Object.keys(identityIssues).length) { showIssues(identityIssues, identityIssues.birth_date && Object.keys(identityIssues).length === 1 ? 2 : 1); return; }
     const nameForm = new FormData(formElement);
-    const issues = { ...documentErrors(['player_photo'], files, labels), ...playerFieldErrors(Object.fromEntries([...nameForm].map(([key, value]) => [key, String(value)])), minor) };
-    for (const signature of paperFlow ? [] : [signatureKind]) {
-      if (!files[signature]) issues[signature] = `Falta ${labels[signature].toLocaleLowerCase()}.`;
-    }
+    const issues = { ...documentErrors(['player_photo'], files, labels), ...playerFieldErrors(Object.fromEntries([...nameForm].map(([key, value]) => [key, String(value)]))) };
+
     if (Object.keys(issues).length) { showIssues(issues); return; }
     setFieldErrors({});
     saving.current = true; setBusy(true);
@@ -492,7 +495,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
         }
         if (body?.name) for (const name of ['given_names', 'paternal_surname', 'maternal_surname']) issues[name] = Array.isArray(body.name) ? body.name.join(' ') : String(body.name);
         if (Object.keys(issues).length) {
-          showIssues(issues, issues.accepted_terms ? 0 : issues.birth_date || documentKinds.some(name => issues[name]) ? 1 : 2); return;
+          showIssues(issues, issues.accepted_terms ? 0 : documentKinds.some(name => issues[name]) ? 1 : 2); return;
         }
         throw new Error(body.detail || Object.values(body).flat().join(" ") || "No se pudo guardar. Intenta de nuevo.");
       }
@@ -517,10 +520,10 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
         const input = event.target;
         if (!(input instanceof HTMLInputElement) || !fieldErrors[input.name]) return;
         const values = Object.fromEntries([...new FormData(event.currentTarget)].map(([key, value]) => [key, String(value)]));
-        const updated = playerFieldErrors(values, minor);
+        const updated = playerFieldErrors(values);
         setFieldErrors(current => Object.fromEntries(Object.entries(current).filter(([key]) => !['given_names', 'paternal_surname', 'maternal_surname', 'phone', 'guardian_name'].includes(key) || !!updated[key]).map(([key, message]) => [key, updated[key] || message])));
       }}>
-        <header className="enrollment-wizard-header"><span>Paso {embedded ? step : step + 1} de {embedded ? 2 : 3}</span><h1>{["Aviso y aceptación", "Fecha e identificación", paperFlow ? "Selfie y datos del jugador" : "Foto y datos del menor"][step]}</h1></header>
+        <header className="enrollment-wizard-header"><span>Paso {embedded ? step : step + 1} de {embedded ? 2 : 3}</span><h1>{["Aviso y aceptación", "Identificación", paperFlow ? "Selfie y datos del jugador" : "Foto y datos del menor"][step]}</h1></header>
         <div ref={content} className="enrollment-wizard-content">
           {!defaults ? <p>{error ? "Solicita otro enlace si este ya no está disponible." : "Cargando…"}</p> : <>
             <section hidden={step !== 0}>
@@ -533,7 +536,6 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
             <section hidden={step !== 1}>
               <div className="enrollment-wizard-person-switch"><Button type="button" className="primary" onClick={() => { cancelIdentityRead(); setMinorRead(false); setMinorMode(value => !value); setExtracted({given_names: "", paternal_surname: "", maternal_surname: ""}); setDocumentAge(""); setExtractedCurp(""); setBirthDate(""); setIdentity("unknown"); setError(""); }}>{minorMode ? "Registrar adulto" : "Registrar menor de edad"}</Button></div>
               <div className="enrollment-wizard-identity-fields">
-              {minorMode && <EnrollmentField name="birth_date" error={fieldErrors.birth_date}><EnrollmentDatePicker label="Fecha de nacimiento" name="birth_date" required birthday forceNative={embedded} value={birthDate} max={maxDate} invalid={!!fieldErrors.birth_date} describedBy={fieldErrors.birth_date ? 'enrollment-error-birth_date' : undefined} onChange={value => { setBirthDate(value); if (!birthDateError(value, maxDate)) clearIssue('birth_date'); }} /></EnrollmentField>}
               {!minorMode && files.ine_front && <Label>Tipo de documento<NativeSelect value={identity} disabled={readBusy} onChange={event => setIdentity(event.target.value)}>
                 <option value="unknown">Selecciona el tipo</option>
                 {Object.entries(adultIdentityLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -562,14 +564,14 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
                   {minor && <EnrollmentField name="curp_text" full error={fieldErrors.curp_text}><Label>CURP del menor (opcional)<Input {...accessibility('curp_text')} name="curp_text" key={extractedCurp} defaultValue={extractedCurp} maxLength={18} autoCapitalize="characters" onChange={() => clearIssue("curp_text")} disabled={step !== 2} /></Label></EnrollmentField>}
                   <Label>Equipo<Input readOnly value={defaults.team} /></Label>
                   <Label>Torneo<Input readOnly value={defaults.tournament} /></Label>
-                  <EnrollmentField name="birth_date" error={fieldErrors.birth_date}><EnrollmentDatePicker label="Fecha de nacimiento" name="birth_date_review" required birthday value={birthDate} max={maxDate} invalid={!!fieldErrors.birth_date} onChange={value => { setBirthDate(value); if (!birthDateError(value, maxDate)) clearIssue("birth_date"); }} /></EnrollmentField>
-                  <EnrollmentField name="phone" error={fieldErrors.phone}><Label>Teléfono de contacto (opcional para adultos)<Input {...accessibility('phone')} name="phone" required={minor} type="tel" maxLength={30} defaultValue={defaults.delegate_phone || ""} disabled={step !== 2} /></Label></EnrollmentField>
+                  <EnrollmentField name="birth_date" error={fieldErrors.birth_date}><EnrollmentDatePicker label="Fecha de nacimiento" name="birth_date" required birthday value={birthDate} max={maxDate} invalid={!!fieldErrors.birth_date} onChange={value => { setBirthDate(value); if (!birthDateError(value, maxDate)) clearIssue("birth_date"); }} /></EnrollmentField>
+                  <EnrollmentField name="phone" error={fieldErrors.phone}><Label>Teléfono de contacto (opcional)<Input {...accessibility('phone')} name="phone" type="tel" maxLength={30} defaultValue={defaults.delegate_phone || ""} disabled={step !== 2} /></Label></EnrollmentField>
                   <EnrollmentField name="phone_secondary" error={fieldErrors.phone_secondary}><Label>Teléfono de emergencia (opcional)<Input {...accessibility('phone_secondary')} name="phone_secondary" type="tel" maxLength={30} disabled={step !== 2} /></Label></EnrollmentField>
-                  {minor && <EnrollmentField name="guardian_name" full error={fieldErrors.guardian_name}><Label>Nombre del padre o tutor<Input {...accessibility('guardian_name')} name="guardian_name" required maxLength={160} disabled={step !== 2} /></Label></EnrollmentField>}
+                  {minor && <EnrollmentField name="guardian_name" full error={fieldErrors.guardian_name}><Label>Nombre del padre o tutor (opcional)<Input {...accessibility('guardian_name')} name="guardian_name" maxLength={160} disabled={step !== 2} /></Label></EnrollmentField>}
                 </div>
               </div>
-              {!paperFlow && <div className="enrollment-wizard-signatures"><EnrollmentField key={signatureKind} name={signatureKind} error={fieldErrors[signatureKind]}><Signature label={labels[signatureKind]} onChange={blob => attach(signatureKind, blob)} /></EnrollmentField></div>}
-              {minor && <p>El padre o tutor autoriza la participación del menor y acepta los compromisos anteriores.</p>}
+              {!paperFlow && <div className="enrollment-wizard-signatures"><EnrollmentField key={signatureKind} name={signatureKind} error={fieldErrors[signatureKind]}><Signature label={labels[signatureKind] + " (opcional)"} onChange={blob => attach(signatureKind, blob)} /></EnrollmentField></div>}
+              {minor && files.guardian_signature && <p>El padre o tutor autoriza la participación del menor y acepta los compromisos anteriores.</p>}
             </section>
           </>}
         </div>

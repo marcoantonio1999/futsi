@@ -159,11 +159,7 @@ export function EnrollmentApproval({
           : 0) <
       18;
     const required = minor
-      ? [
-          "player_photo",
-          "minor_credential",
-          "guardian_signature",
-        ]
+      ? ["player_photo", "minor_credential"]
       : [
           "player_photo",
           ...(selected.document_checklist?.includes("paper_signature")

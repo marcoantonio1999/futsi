@@ -238,10 +238,6 @@ class EnrollmentInput(serializers.Serializer):
         accepted = data.pop("accepted_terms")
         if not accepted and not self.context.get("local_registration"):
             raise ValidationError("Debes aceptar los compromisos del formato.")
-        if is_minor(data["birth_date"]) and not data["phone"]:
-            raise ValidationError({"phone": "Escribe el teléfono de contacto."})
-        if is_minor(data["birth_date"]) and not data["guardian_name"]:
-            raise ValidationError("Para menores es obligatorio el nombre del padre o tutor.")
         if is_minor(data["birth_date"]) != (data["identity_type"] == "minor"):
             raise ValidationError("Revisa el tipo de documentación según la edad del jugador.")
         return data
@@ -425,7 +421,7 @@ class PublicEnrollmentView(APIView):
         assert_no_pending_sanction(fields['name'], fields['birth_date'])
         kinds = ["player_photo"]
         if is_minor(fields["birth_date"]):
-            kinds.extend(["minor_credential", "guardian_signature"])
+            kinds.append("minor_credential")
         elif fields["identity_type"] == "ine":
             kinds.extend(["ine_front"])
             if request.data.get("paper_signature") != "true":
@@ -439,7 +435,7 @@ class PublicEnrollmentView(APIView):
         direct = request.data.get('uploaded_documents')
         # Determine which optional files were supplied before checking the full set.
         if is_minor(fields['birth_date']):
-            optional_kinds = ('guardian_ine_front', 'guardian_ine_back', 'curp')
+            optional_kinds = ('guardian_signature', 'guardian_ine_front', 'guardian_ine_back', 'curp')
             if isinstance(direct, list):
                 try:
                     optional = [signing.loads(receipt, salt=UPLOAD_SALT, max_age=1200)['kind'] for receipt in direct]
@@ -948,7 +944,7 @@ class EnrollmentValidationView(APIView):
             assert_not_blacklisted(row.name, row.birth_date, locked=True)
             required = {'player_photo'}
             if is_minor(row.birth_date, timezone.localdate(row.signed_at)):
-                required.update(['minor_credential', 'guardian_signature'])
+                required.add('minor_credential')
             elif row.identity_type == 'ine':
                 required.add('ine_front')
                 if 'paper_signature' not in (row.document_checklist or []):

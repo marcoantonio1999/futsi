@@ -25,7 +25,7 @@ export function documentErrors(kinds: string[], files: Record<string, Blob | nul
   }
   return errors;
 }
-export function playerFieldErrors(values: Record<string, string>, minor: boolean): EnrollmentErrors {
+export function playerFieldErrors(values: Record<string, string>): EnrollmentErrors {
   const errors: EnrollmentErrors = {};
   const names = ['given_names', 'paternal_surname', 'maternal_surname'];
   const titles = ['tus nombre(s)', 'tu apellido paterno', 'tu apellido materno'];
@@ -41,7 +41,5 @@ export function playerFieldErrors(values: Record<string, string>, minor: boolean
   if (!names.some(key => errors[key]) && validateEnrollmentName(names.map(key => values[key] || ''))) {
     names.forEach(key => { errors[key] = 'El nombre completo no debe superar 160 caracteres.'; });
   }
-  if (minor && !(values.phone || '').trim()) errors.phone = 'Escribe tu teléfono de contacto.';
-  if (minor && !(values.guardian_name || '').trim()) errors.guardian_name = 'Escribe el nombre del padre o tutor.';
   return errors;
 }

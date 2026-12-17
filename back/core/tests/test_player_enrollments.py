@@ -105,8 +105,11 @@ class PlayerEnrollmentTests(TestCase):
         response = self.client.post(f"/api/player-enrollments/{row.pk}/validate/", {"confirmed": True, "documents_reviewed": list(row.documents.values_list("id", flat=True))}, format="json")
         self.assertEqual(response.status_code, 200, response.data)
 
-    def test_minor_without_guardian_ine_can_be_registered_and_approved(self):
-        data = self.payload(minor=True)
+    def test_minor_without_guardian_details_can_be_registered_and_approved(self):
+        data = self.payload(minor=True, tutor=False)
+        del data["phone"]
+        del data["phone_secondary"]
+        del data["player_signature"]
         del data["guardian_ine_front"]
         del data["guardian_ine_back"]
         response = self.client.post(self.url, data, format="multipart")
@@ -958,11 +961,12 @@ class PlayerEnrollmentTests(TestCase):
         self.assertEqual(self.client.get("/api/player-enrollments/?team=Otro").json()["count"], 0)
         self.assertTrue(PlayerEnrollment.objects.first().terms_text)
 
-    def test_minor_needs_tutor_name_and_signature(self):
-        self.assertEqual(self.client.post(self.url, self.payload(minor=True, tutor=False), format="multipart").status_code, 400)
-        data = self.payload(minor=True); del data["guardian_signature"]
-        self.assertEqual(self.client.post(self.url, data, format="multipart").status_code, 400)
-        self.assertEqual(self.client.post(self.url, self.payload(minor=True), format="multipart").status_code, 201)
+    def test_minor_can_provide_tutor_name_without_signature(self):
+        data = self.payload(minor=True)
+        del data["guardian_signature"]
+        data["phone"] = ""
+        self.assertEqual(self.client.post(self.url, data, format="multipart").status_code, 201)
+        self.assertFalse(PlayerEnrollmentDocument.objects.filter(kind="guardian_signature").exists())
 
     def test_minor_accepts_only_guardian_signature_and_does_not_store_child_signature(self):
         data = self.payload(minor=True)
