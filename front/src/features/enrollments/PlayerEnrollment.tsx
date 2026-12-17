@@ -70,8 +70,8 @@ export function under18(date: string, today = new Date()) {
 }
 
 
-function Upload({ label, photo = false, scanner = false, onChange, onProcessing }: {
-  label: string; photo?: boolean; scanner?: boolean; onChange: (file: File | null) => void; onProcessing?: (busy: boolean) => void;
+function Upload({ label, photo = false, scanner = false, cropAttachment = false, onChange, onProcessing }: {
+  label: string; photo?: boolean; scanner?: boolean; cropAttachment?: boolean; onChange: (file: File | null) => void; onProcessing?: (busy: boolean) => void;
 }) {
   const upload = useRef<HTMLInputElement>(null);
   const scanRequest = useRef<AbortController | null>(null);
@@ -100,10 +100,10 @@ function Upload({ label, photo = false, scanner = false, onChange, onProcessing 
     previewRef.current = ""; setPreview(""); setName(""); setUploadError(""); onChange(null);
     setProcessing(true); onProcessing?.(true);
     try {
-      const source = file && scanner ? await autoCropIdentity(file, scanned) : file;
+      const source = file && (scanned || cropAttachment) ? await autoCropIdentity(file, scanned) : file;
       const prepared = source ? await compressEnrollmentPhoto(source) : null;
       if (version !== selection.current) return;
-      if (scanned && source === file) setUploadError("No se detectaron los bordes del documento. Revisa la imagen y vuelve a escanear si es necesario.");
+      if (scanned && source === file) setUploadError("Revisa la imagen completa. Si sobra espacio, ajusta el área en el escáner y vuelve a escanear.");
       const url = prepared?.type.startsWith("image/") ? URL.createObjectURL(prepared) : "";
       previewRef.current = url; setPreview(url);
       setName(prepared ? `${prepared.name} · ${(prepared.size / 1_000_000).toFixed(2)} MB${prepared !== file ? " · comprimida" : ""}` : ""); onChange(prepared);
@@ -127,7 +127,7 @@ function Upload({ label, photo = false, scanner = false, onChange, onProcessing 
       if (!blob.size || blob.size > ENROLLMENT_FILE_MAX_BYTES) throw new Error("La imagen escaneada no es válida.");
       scanRequest.current = null;
       setScanning(false);
-      await select(new File([blob], "documento-escaneado.jpg", {type: "image/jpeg"}), true);
+      await select(new File([blob], photo ? "foto-escaneada.jpg" : "documento-escaneado.jpg", {type: "image/jpeg"}), true);
       setZoomOpen(true);
     } catch (reason) {
       if (request.signal.aborted) return;
@@ -147,7 +147,7 @@ function Upload({ label, photo = false, scanner = false, onChange, onProcessing 
   return <Card as="section" className={"upload-box " + (photo ? "player-photo" : "")}>
     <p>{label}</p>
     {photo && <small>Sin lentes, gorras u objetos que tapen la cara.</small>}
-    {preview && (scanner ? <button type="button" className="upload-document-preview" onClick={() => setZoomOpen(true)} aria-label="Abrir imagen del documento"><img key={preview} src={preview} alt={label + " adjunta"} onLoad={event => {
+    {preview && (scanner ? <button type="button" className="upload-document-preview" onClick={() => setZoomOpen(true)} aria-label={`Ampliar imagen de ${label}`}><img key={preview} src={preview} alt={label + " adjunta"} onLoad={event => {
       if (previewRef.current !== preview) return;
       try {
         const source = event.currentTarget;
@@ -158,13 +158,13 @@ function Upload({ label, photo = false, scanner = false, onChange, onProcessing 
       try { const source = event.currentTarget; setLighting(sampleLighting(source, source.naturalWidth, source.naturalHeight, document.createElement("canvas"))); }
       catch { setLightingUnavailable(true); }
     }} onError={() => { if (previewRef.current === preview) setLightingUnavailable(true); }} />)}
-    {preview && scanner && <Button type="button" onClick={() => setZoomOpen(true)}>Ampliar documento</Button>}
-    {preview && zoomOpen && <DocumentZoom url={preview} title="Documento escaneado" onClose={() => setZoomOpen(false)} />}
+    {preview && scanner && <Button type="button" onClick={() => setZoomOpen(true)}>{photo ? "Ampliar foto" : "Ampliar documento"}</Button>}
+    {preview && zoomOpen && <DocumentZoom url={preview} title={label} onClose={() => setZoomOpen(false)} />}
     {preview && <LightingIndicator result={lighting} checking={!lighting && !lightingUnavailable} unavailable={lightingUnavailable} />}
     <div className="upload-actions">
       <Button type="button" onClick={() => upload.current?.click()}>Adjuntar</Button>
       <Button type="button" onClick={() => setCameraOpen(true)}>Tomar foto</Button>
-      {scanner && <Button type="button" disabled={scanning || processing} onClick={() => void scanDocument()}>{scanning ? "Escaneando…" : "Escanear documento"}</Button>}
+      {scanner && <Button type="button" disabled={scanning || processing} onClick={() => void scanDocument()}>{scanning ? "Escaneando…" : photo ? "Escanear foto" : "Escanear documento"}</Button>}
       {scanning && <Button type="button" onClick={() => { cancelScan(); setUploadError("Si la ventana del escáner sigue abierta, ciérrala. Puedes usar Adjuntar o Tomar foto."); }}>Cancelar escaneo</Button>}
     </div>
     <Input ref={upload} type="file" hidden accept={photo ? "image/jpeg,image/png" : "image/jpeg,image/png,application/pdf"}
@@ -467,7 +467,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
         const updated = playerFieldErrors(values, minor);
         setFieldErrors(current => Object.fromEntries(Object.entries(current).filter(([key]) => !['given_names', 'paternal_surname', 'maternal_surname', 'phone', 'guardian_name'].includes(key) || !!updated[key]).map(([key, message]) => [key, updated[key] || message])));
       }}>
-        <header className="enrollment-wizard-header"><span>Paso {embedded ? step : step + 1} de {embedded ? 2 : 3}</span><h1>{["Aviso y aceptación", "Fecha e identificación", "Selfie y datos del jugador"][step]}</h1></header>
+        <header className="enrollment-wizard-header"><span>Paso {embedded ? step : step + 1} de {embedded ? 2 : 3}</span><h1>{["Aviso y aceptación", "Fecha e identificación", paperFlow ? "Selfie y datos del jugador" : "Foto y datos del menor"][step]}</h1></header>
         <div ref={content} className="enrollment-wizard-content">
           {!defaults ? <p>{error ? "Solicita otro enlace si este ya no está disponible." : "Cargando…"}</p> : <>
             <section hidden={step !== 0}>
@@ -488,7 +488,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
               </NativeSelect></Label>}
               </div>
               {<div className="enrollment-wizard-uploads">{documentKinds.map(item =>
-                <EnrollmentField key={item} name={item} error={fieldErrors[item]}><Upload label={item === "ine_front" ? "Documento de identidad" : labels[item]} scanner={item === "ine_front"}
+                <EnrollmentField key={item} name={item} error={fieldErrors[item]}><Upload label={item === "ine_front" ? "Documento de identidad" : labels[item]} scanner cropAttachment={item === "ine_front"}
                   onChange={file => attach(item, file)} onProcessing={value => processing(item, value)} /></EnrollmentField>)}</div>}
               {(minorMode || !minor) && <Button type="button" disabled={readBusy || processingPhoto} onClick={() => void readIdentity()}>{readBusy ? "Procesando datos…" : minorMode ? "Procesar documento del menor" : "Procesar documento"}</Button>}
               {readBusy && <Button type="button" onClick={cancelIdentityRead}>Cancelar lectura</Button>}
@@ -497,7 +497,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
             </section>
             <section hidden={step !== 2}>
               <div className="enrollment-wizard-player">
-                <EnrollmentField name="player_photo" error={fieldErrors.player_photo}><Upload label="Selfie del jugador" photo onChange={file => attach("player_photo", file)} onProcessing={value => processing("player_photo", value)} /></EnrollmentField>
+                <EnrollmentField name="player_photo" error={fieldErrors.player_photo}><Upload label={paperFlow ? "Selfie del jugador" : "Foto del menor"} photo scanner={!paperFlow} onChange={file => attach("player_photo", file)} onProcessing={value => processing("player_photo", value)} /></EnrollmentField>
                 <div className="player-fields">
                   <EnrollmentField name="given_names" full error={fieldErrors.given_names}><Label>Nombre(s)<Input {...accessibility('given_names')} name="given_names" key={extracted.given_names} defaultValue={extracted.given_names} required maxLength={80} autoComplete="given-name" disabled={step !== 2} /></Label></EnrollmentField>
                   <EnrollmentField name="paternal_surname" error={fieldErrors.paternal_surname}><Label>Apellido paterno<Input {...accessibility('paternal_surname')} name="paternal_surname" key={extracted.paternal_surname} defaultValue={extracted.paternal_surname} required maxLength={80} autoComplete="family-name" disabled={step !== 2} /></Label></EnrollmentField>
