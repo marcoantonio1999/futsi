@@ -304,17 +304,33 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
       });
       if (request.signal.aborted) return;
       if (!response.ok) throw new Error(result.detail || "No se pudo leer el documento.");
-      setExtracted({given_names: result.given_names || "", paternal_surname: result.paternal_surname || "", maternal_surname: result.maternal_surname || ""});
+      const names = {
+        given_names: result.given_names?.trim() || "",
+        paternal_surname: result.paternal_surname?.trim() || "",
+        maternal_surname: result.maternal_surname?.trim() || "",
+      };
+      setExtracted(names);
       if (result.birth_date) setBirthDate(result.birth_date);
       setDocumentAge(result.age || "");
       setExtractedCurp(result.curp || "");
       if (minorMode) {
-        if (!result.birth_date) setError("No se encontró la fecha de nacimiento. Agrégala para continuar.");
+        const missing = [
+          !names.given_names && "nombre",
+          !names.paternal_surname && "apellido paterno",
+          !names.maternal_surname && "apellido materno",
+          birthDateError(result.birth_date || "", maxDate) && "fecha de nacimiento",
+        ].filter(Boolean);
+        if (missing.length) {
+          setError("No se pudo leer: " + missing.join(", ") + ". Puedes volver a escanear o completar los datos manualmente.");
+        } else {
+          clearIssue("birth_date");
+        }
         return;
       }
       if (result.birth_date && under18(result.birth_date)) {
+        setFiles(current => ({ ...current, minor_credential: file }));
         setMinorMode(true);
-        setError("La fecha leída indica que el jugador es menor. Completa los documentos del menor.");
+        setError("La fecha leída indica que el jugador es menor. Revisa los datos del menor antes de continuar.");
         return;
       }
       if (Object.hasOwn(adultIdentityLabels, result.detected_type)) setIdentity(result.detected_type);
@@ -479,7 +495,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
               {consent}
             </section>
             <section hidden={step !== 1}>
-              <div className="enrollment-wizard-person-switch"><Button type="button" className="primary" onClick={() => { cancelIdentityRead(); setMinorMode(value => !value); setBirthDate(""); setIdentity("unknown"); setError(""); }}>{minorMode ? "Registrar adulto" : "Registrar menor de edad"}</Button></div>
+              <div className="enrollment-wizard-person-switch"><Button type="button" className="primary" onClick={() => { cancelIdentityRead(); setMinorMode(value => !value); setExtracted({given_names: "", paternal_surname: "", maternal_surname: ""}); setDocumentAge(""); setExtractedCurp(""); setBirthDate(""); setIdentity("unknown"); setError(""); }}>{minorMode ? "Registrar adulto" : "Registrar menor de edad"}</Button></div>
               {minorMode && <p>Adjunta el documento del menor. Si eliges procesarlo, se enviará a OpenAI para leer los datos visibles. Revísalos antes de guardar.</p>}
               <div className="enrollment-wizard-identity-fields">
               {minorMode && <EnrollmentField name="birth_date" error={fieldErrors.birth_date}><EnrollmentDatePicker label="Fecha de nacimiento" name="birth_date" required birthday forceNative={embedded} value={birthDate} max={maxDate} invalid={!!fieldErrors.birth_date} describedBy={fieldErrors.birth_date ? 'enrollment-error-birth_date' : undefined} onChange={value => { setBirthDate(value); if (!birthDateError(value, maxDate)) clearIssue('birth_date'); }} /></EnrollmentField>}
@@ -494,6 +510,9 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
               {(minorMode || !minor) && <Button type="button" disabled={readBusy || processingPhoto} onClick={() => void readIdentity()}>{readBusy ? "Procesando datos…" : minorMode ? "Procesar documento del menor" : "Procesar documento"}</Button>}
               {readBusy && <Button type="button" onClick={cancelIdentityRead}>Cancelar lectura</Button>}
               {files.ine_front && !minorMode && <Button type="button" disabled={identity === "unknown" || processingPhoto} onClick={() => navigate(2)}>Continuar con selección manual</Button>}
+              {minorMode && !readBusy && Object.values(extracted).some(Boolean) && (
+                <p role="status">Nombre leído: <strong>{[extracted.given_names, extracted.paternal_surname, extracted.maternal_surname].filter(Boolean).join(" ")}</strong>. Selecciona Siguiente para revisar y corregir los datos.</p>
+              )}
               {minorMode && documentAge && <p>Edad indicada en el documento: {documentAge}. Verifica que sea correcta.</p>}
             </section>
             <section hidden={step !== 2}>
