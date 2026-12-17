@@ -105,8 +105,9 @@ class PlayerEnrollmentTests(TestCase):
         response = self.client.post(f"/api/player-enrollments/{row.pk}/validate/", {"confirmed": True, "documents_reviewed": list(row.documents.values_list("id", flat=True))}, format="json")
         self.assertEqual(response.status_code, 200, response.data)
 
-    def test_minor_without_guardian_back_can_be_registered_and_approved(self):
+    def test_minor_without_guardian_ine_can_be_registered_and_approved(self):
         data = self.payload(minor=True)
+        del data["guardian_ine_front"]
         del data["guardian_ine_back"]
         response = self.client.post(self.url, data, format="multipart")
         self.assertEqual(response.status_code, 201, response.data)
@@ -945,10 +946,10 @@ class PlayerEnrollmentTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, content)
 
-    def test_minor_requires_one_child_document_and_tutor_identity(self):
-        for kind in ("guardian_ine_front", "minor_credential"):
-            data = self.payload(minor=True); del data[kind]
-            self.assertEqual(self.client.post(self.url, data, format="multipart").status_code, 400)
+    def test_minor_requires_one_child_document(self):
+        data = self.payload(minor=True)
+        del data["minor_credential"]
+        self.assertEqual(self.client.post(self.url, data, format="multipart").status_code, 400)
 
     def test_team_and_tournament_filter_and_terms_snapshot(self):
         self.client.post(self.url, self.payload(), format="multipart")

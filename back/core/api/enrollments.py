@@ -418,7 +418,7 @@ class PublicEnrollmentView(APIView):
         assert_no_pending_sanction(fields['name'], fields['birth_date'])
         kinds = ["player_photo"]
         if is_minor(fields["birth_date"]):
-            kinds.extend(["minor_credential", "guardian_ine_front", "guardian_signature"])
+            kinds.extend(["minor_credential", "guardian_signature"])
         elif fields["identity_type"] == "ine":
             kinds.extend(["ine_front"])
             if request.data.get("paper_signature") != "true":
@@ -430,16 +430,17 @@ class PublicEnrollmentView(APIView):
             kinds.extend(["identity_document"])
             if request.data.get("paper_signature") != "true": kinds.append("player_signature")
         direct = request.data.get('uploaded_documents')
-        # Accept optional legacy documents only after validating their signed receipts.
+        # Determine which optional files were supplied before checking the full set.
         if is_minor(fields['birth_date']):
+            optional_kinds = ('guardian_ine_front', 'guardian_ine_back', 'curp')
             if isinstance(direct, list):
                 try:
                     optional = [signing.loads(receipt, salt=UPLOAD_SALT, max_age=1200)['kind'] for receipt in direct]
                 except (signing.BadSignature, KeyError, TypeError, ValueError):
                     raise ValidationError('La carga venció. Selecciona los archivos de nuevo.') from None
-                kinds.extend(kind for kind in ('guardian_ine_back', 'curp') if kind in optional)
+                kinds.extend(kind for kind in optional_kinds if kind in optional)
             else:
-                kinds.extend(kind for kind in ('guardian_ine_back', 'curp') if request.FILES.get(kind))
+                kinds.extend(kind for kind in optional_kinds if kind in request.FILES)
         files = [] if direct is not None else [(kind, *validated_file(request.FILES.get(kind), kind)) for kind in kinds]
         # Reject invalid invitations before transferring any private files.
         invitation = get_object_or_404(PlayerEnrollmentInvitation, token=token, purpose='enroll')
@@ -940,7 +941,7 @@ class EnrollmentValidationView(APIView):
             assert_not_blacklisted(row.name, row.birth_date, locked=True)
             required = {'player_photo'}
             if is_minor(row.birth_date, timezone.localdate(row.signed_at)):
-                required.update(['minor_credential', 'guardian_ine_front', 'guardian_signature'])
+                required.update(['minor_credential', 'guardian_signature'])
             elif row.identity_type == 'ine':
                 required.add('ine_front')
                 if 'paper_signature' not in (row.document_checklist or []):

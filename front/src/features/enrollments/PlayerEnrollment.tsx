@@ -49,7 +49,7 @@ const GameRolePlanner = lazy(() => import("../game-roles/GameRolePlanner").then(
 const labels: Record<string, string> = {
   player_photo: "Foto del jugador", ine_front: "INE frente", ine_back: "INE reverso",
   identity_document: "Documento de identidad", minor_credential: "Documento del menor", curp: "CURP",
-  guardian_ine_front: "INE del tutor frente", guardian_ine_back: "INE del tutor reverso",
+  guardian_ine_front: "Frente del INE del padre o tutor (opcional)", guardian_ine_back: "INE del tutor reverso",
   player_signature: "Firma del jugador", guardian_signature: "Firma del tutor",
 };
 const ENROLLMENT_FILE_MAX_BYTES = 20_000_000;
@@ -384,10 +384,11 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
   const kind = minor ? "minor" : identity;
   const documentKinds = (minorMode || minor) ? ["minor_credential", "guardian_ine_front"] : ["ine_front"];
   const signatureKind = minor ? 'guardian_signature' : 'player_signature';
-  const required = paperFlow ? ["player_photo", ...documentKinds] : ["player_photo", signatureKind, ...documentKinds];
+  const documentsToSubmit = documentKinds.filter(item => item !== "guardian_ine_front" || files[item]);
+  const uploadKinds = paperFlow ? ["player_photo", ...documentsToSubmit] : ["player_photo", signatureKind, ...documentsToSubmit];
   function navigate(next: number) { cancelIdentityRead(); setError(""); setFieldErrors({}); setStep(next); if (content.current) content.current.scrollTop = 0; }
   function identityErrors() {
-    const issues = documentErrors(documentKinds, files, labels);
+    const issues = documentErrors(documentsToSubmit, files, labels);
     if (!minorMode && identity === "unknown") return {ine_front: "Selecciona el tipo de documento o vuelve a procesarlo.", ...issues};
     const dateError = birthDateError(birthDate, maxDate) || (minorMode && birthDate && !minor ? "Para un adulto selecciona Registrar adulto." : "");
     return dateError ? { birth_date: dateError, ...issues } : issues;
@@ -424,7 +425,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
       if (embedded) form.set("local_registration", "true");
       if (paperFlow) form.set("paper_signature", "true");
       const endpoint = "/player-enrollments/public/" + encodeURIComponent(invitation) + "/";
-      const uploadedFiles = Object.fromEntries(required.map(item => [!minor && item === "ine_front" ? (identity === "ine" ? "ine_front" : identity === "curp" ? "curp" : "identity_document") : item, files[item]!]));
+      const uploadedFiles = Object.fromEntries(uploadKinds.map(item => [!minor && item === "ine_front" ? (identity === "ine" ? "ine_front" : identity === "curp" ? "curp" : "identity_document") : item, files[item]!]));
       if (!defaults?.direct_upload) Object.entries(uploadedFiles).forEach(([item, file]) => form.append(item, file,
         item.includes("signature") ? item + ".png" : (file as File).name));
       const response = defaults?.direct_upload
@@ -432,7 +433,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
         : await fetch(API_URL + endpoint, { method: "POST", headers: embedded && staffToken ? {Authorization: `Token ${staffToken}`} : undefined, body: form, signal: AbortSignal.timeout(180000) });
       const body = await response.json().catch(() => { throw new Error("El servidor no respondió correctamente. Intenta de nuevo."); });
       if (!response.ok) {
-        const fieldNames = ['birth_date', ...required, 'given_names', 'paternal_surname', 'maternal_surname', 'phone', 'phone_secondary', 'guardian_name', 'curp_text', 'accepted_terms'];
+        const fieldNames = ['birth_date', ...uploadKinds, 'given_names', 'paternal_surname', 'maternal_surname', 'phone', 'phone_secondary', 'guardian_name', 'curp_text', 'accepted_terms'];
         const issues: EnrollmentErrors = {};
         if (body && typeof body === 'object') for (const name of fieldNames) {
           if (body[name]) issues[name] = Array.isArray(body[name]) ? body[name].join(' ') : String(body[name]);
@@ -479,7 +480,7 @@ export function PublicPlayerEnrollment({ invitation, embedded = false, staffToke
             </section>
             <section hidden={step !== 1}>
               <div className="enrollment-wizard-person-switch"><Button type="button" className="primary" onClick={() => { cancelIdentityRead(); setMinorMode(value => !value); setBirthDate(""); setIdentity("unknown"); setError(""); }}>{minorMode ? "Registrar adulto" : "Registrar menor de edad"}</Button></div>
-              {minorMode && <p>Adjunta el documento del menor y el frente del INE del padre o tutor. El documento del menor se enviará a OpenAI para leer los datos visibles; revísalos y corrígelos antes de guardar.</p>}
+              {minorMode && <p>Adjunta el documento del menor. Si eliges procesarlo, se enviará a OpenAI para leer los datos visibles. Revísalos antes de guardar.</p>}
               <div className="enrollment-wizard-identity-fields">
               {minorMode && <EnrollmentField name="birth_date" error={fieldErrors.birth_date}><EnrollmentDatePicker label="Fecha de nacimiento" name="birth_date" required birthday forceNative={embedded} value={birthDate} max={maxDate} invalid={!!fieldErrors.birth_date} describedBy={fieldErrors.birth_date ? 'enrollment-error-birth_date' : undefined} onChange={value => { setBirthDate(value); if (!birthDateError(value, maxDate)) clearIssue('birth_date'); }} /></EnrollmentField>}
               {!minorMode && files.ine_front && <Label>Tipo de documento<NativeSelect value={identity} disabled={readBusy} onChange={event => setIdentity(event.target.value)}>
