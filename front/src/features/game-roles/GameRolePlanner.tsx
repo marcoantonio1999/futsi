@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, GripVertical, Plus, Share2, Shuffle, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, GripVertical, Pencil, Plus, Share2, Shuffle, X } from "lucide-react";
 import { apiRequest } from "../../api";
 import { Button, Card, Input, Label, NativeSelect } from "../../components/ui/enrollment-ui";
 import type { Site, Tournament } from "../../types";
@@ -90,7 +90,7 @@ export function GameRolePlanner({ token, userId, tournaments, sites, onOpenMatri
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
   const [tournamentId, setTournamentId] = useEnrollmentViewState("gameRoles.tournament", "");
-  const [addingRound, setAddingRound] = useState(false);
+  const [roundEditor, setRoundEditor] = useState<{ round?: Round } | null>(null);
   const [sharedRound, setSharedRound] = useState<{ tournamentId: number; roundId: number } | null>(null);
   const [addingSlot, setAddingSlot] = useState(false);
   const [availability, setAvailability] = useState<{ key: string; value: PlannerWeek | null } | null>(null);
@@ -231,16 +231,16 @@ export function GameRolePlanner({ token, userId, tournaments, sites, onOpenMatri
     }
   }
 
-  async function addRound(method: string, payload: object, number?: number) {
+  async function saveRound(method: string, payload: object, number?: number) {
     const result = await apiRequest<Matrix>(matrixPath(tournament.id), token, { method, body: JSON.stringify(payload) });
-    const created = result.rounds.find(item => item.number === number);
+    const saved = result.rounds.find(item => item.number === number);
     setData(current => ({ ...current, [tournament.id]: result }));
-    setAddingRound(false);
+    setRoundEditor(null);
     resetDraft();
-    if (created) {
-      setRoundId(created.id);
+    if (saved) {
+      setRoundId(saved.id);
       setWeek("");
-      setMessage(`Jornada ${created.number} lista para programar.`);
+      setMessage(roundEnded(saved, today) ? `Jornada ${saved.number} guardada como cerrada.` : `Jornada ${saved.number} lista para programar.`);
     }
     return result;
   }
@@ -460,8 +460,11 @@ export function GameRolePlanner({ token, userId, tournaments, sites, onOpenMatri
         {!round && <option value="" disabled>{rounds.length ? "Sin jornada en esta semana" : "Sin jornadas"}</option>}
         {rounds.map(row => <option key={row.id} value={row.id}>Jornada {row.number}</option>)}
       </NativeSelect></Label>
-      <Button type="button" className="primary" onClick={() => setAddingRound(true)} disabled={!matrix || loading || busy}>
+      <Button type="button" className="primary" onClick={() => setRoundEditor({})} disabled={!matrix || loading || busy}>
         <Plus aria-hidden="true" />Agregar jornada
+      </Button>
+      <Button type="button" className="primary" disabled={!round || loading || busy} onClick={() => setRoundEditor({ round })}>
+        <Pencil aria-hidden="true" />Editar jornada
       </Button>
       <Button type="button" className="primary" onClick={propose} disabled={!suggestionRound || !weekAvailability || loading || busy}><Shuffle aria-hidden="true" />Sugerir jornada</Button>
       <Button type="button" className="primary" disabled={!round || loading || busy}
@@ -640,10 +643,10 @@ export function GameRolePlanner({ token, userId, tournaments, sites, onOpenMatri
       {matrix && <PlannerMatrix matrix={matrix} tournamentName={tournament.name} />}
       </div>
     </div>}
-    {addingRound && matrix && <MatrixEditor editor={{ kind: "round" }} matrix={matrix} tournamentName={tournament.name}
+    {roundEditor && matrix && <MatrixEditor editor={{ kind: "round", round: roundEditor.round }} matrix={matrix} tournamentName={tournament.name}
       schedule={matrix.weekly_schedule ?? []} selected={round}
       initialRoundDate={!rounds.length || (week && !rounds.some(item => days.some(day => during(day, item)))) ? monday : undefined}
-      onClose={() => setAddingRound(false)} onSave={addRound} />}
+      onClose={() => setRoundEditor(null)} onSave={saveRound} />}
     {sharedRound && <GameRoleShare path={`${matrixPath(sharedRound.tournamentId)}rounds/${sharedRound.roundId}/share/`} token={token}
       reminderKey={`${sharedRound.tournamentId}/${sharedRound.roundId}`} onClose={() => setSharedRound(null)} />}
   </div>;

@@ -604,7 +604,15 @@ export function MatrixEditor({ editor, matrix, tournamentName, schedule, selecte
         await onSave("PATCH", { round_id: editor.round.id, rest_team_id: teamId ? Number(teamId) : null });
       } else {
         const number = Number(form.get("number"));
-        await onSave(round ? "PATCH" : "POST", { round_id: round?.id, number, starts_on: form.get("starts_on") }, number);
+        const start = String(form.get("starts_on"));
+        const duplicate = matrix.rounds.find(item => item.number === number && item.id !== round?.id);
+        if (duplicate) {
+          setError(`La jornada ${number} ya existe (${weekLabel(duplicate.starts_on)}). Selecciónala y pulsa «Editar jornada» para cambiar la fecha.`);
+          return;
+        }
+        if (start !== round?.starts_on && addDays(start, 6) < leagueDay.format(new Date()) &&
+          !window.confirm(`La semana del ${weekLabel(start)} ya pasó. La jornada quedará cerrada y no podrás programar partidos. ¿Guardar de todos modos?`)) return;
+        await onSave(round ? "PATCH" : "POST", { round_id: round?.id, number, starts_on: start }, number);
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : confirmingDelete ? "No se pudo eliminar el partido." : "No se pudo guardar el cambio.");
