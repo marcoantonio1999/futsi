@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { apiRequest } from "../../api";
 import type { User } from "../../types";
+import { canManageAcademy } from "./enrollmentHistory";
 import { EnrollmentAccessDenied, EnrollmentLogin } from "./EnrollmentAccess";
 
 const EnrollmentDashboard = lazy(() => import("./PlayerEnrollment").then(module => ({ default: module.EnrollmentDashboard })));
@@ -44,5 +45,5 @@ export default function EnrollmentApplication() {
   const admin = ["admin", "owner", "dev"].includes(user.role);
   if (!admin && !user.section_permissions?.includes("player_enrollments_only")) return <EnrollmentAccessDenied onLogout={logout} />;
   return <Suspense fallback={loading}><EnrollmentDashboard token={token} userId={user.id} onLogout={logout}
-    canManageRoles={admin || user.section_permissions?.includes("game_roles_manage")} /></Suspense>;
+    canManageAcademy={canManageAcademy(user)} canManageRoles={admin || user.section_permissions?.includes("game_roles_manage")} /></Suspense>;
 }

@@ -22,7 +22,7 @@ import { EnrollmentBrand } from "./EnrollmentBrand";
 import { WhatsAppIcon } from "./WhatsAppIcon";
 import { EnrollmentDatePicker } from "./EnrollmentDatePicker";
 import { EnrollmentNavigation, useEnrollmentNavigation, useEnrollmentViewState, useEnrollmentScrollReady } from './EnrollmentNavigation';
-import { isGameRolesSection, type EnrollmentSection } from './enrollmentHistory';
+import { isAcademySection, isGameRolesSection, type EnrollmentSection } from './enrollmentHistory';
 import { SanctionBadge, type SanctionSummary } from "./SanctionBadge";
 import { WithdrawalPlayerCard, type WithdrawalPlayer } from "./WithdrawalPlayerCard";
 import { WithdrawalHistory } from "./WithdrawalHistory";
@@ -40,6 +40,9 @@ import { fetchEnrollmentDocument } from './fetchEnrollmentDocument';
 import { ChangeDelegate } from "./ChangeDelegate";
 import { sampleLighting, type LightingResult } from './photoLighting';
 import { LightingIndicator } from './LightingIndicator';
+
+const AcademyRegistration = lazy(() => import("./AcademyEnrollment").then(module => ({ default: module.AcademyRegistration })));
+const AcademyAttendance = lazy(() => import("./AcademyEnrollment").then(module => ({ default: module.AcademyAttendance })));
 
 const EnrollmentApproval = lazy(() => import("./EnrollmentApproval").then(module => ({ default: module.EnrollmentApproval })));
 const TournamentsPanel = lazy(() => import("../tournaments/TournamentsPanel").then(module => ({ default: module.TournamentsPanel })));
@@ -738,11 +741,11 @@ export function TeamRosterPage({ team, tournament, token, onBack, autoPrint = fa
   </section>;
 }
 
-export function EnrollmentDashboard(props: { token: string; onLogout: () => void; canManageRoles?: boolean; userId?: number }) {
-  return <EnrollmentNavigation key={props.userId || 0} userId={props.userId || 0} hideGameRoles={props.canManageRoles === false}><EnrollmentDashboardContent {...props} /></EnrollmentNavigation>;
+export function EnrollmentDashboard(props: { token: string; onLogout: () => void; canManageRoles?: boolean; canManageAcademy?: boolean; userId?: number }) {
+  return <EnrollmentNavigation key={props.userId || 0} userId={props.userId || 0} hideGameRoles={props.canManageRoles === false} hideAcademy={!props.canManageAcademy}><EnrollmentDashboardContent {...props} /></EnrollmentNavigation>;
 }
-function EnrollmentDashboardContent({ token, onLogout, canManageRoles = true, userId }: {
-  token: string; onLogout: () => void; canManageRoles?: boolean; userId?: number;
+function EnrollmentDashboardContent({ token, onLogout, canManageRoles = true, canManageAcademy = false, userId }: {
+  token: string; onLogout: () => void; canManageRoles?: boolean; canManageAcademy?: boolean; userId?: number;
 }) {
   const navigation = useEnrollmentNavigation()!;
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -780,7 +783,7 @@ function EnrollmentDashboardContent({ token, onLogout, canManageRoles = true, us
   const [catalogBusy, setCatalogBusy] = useState(true), [catalogError, setCatalogError] = useState("");
   const [inviteTournament, setInviteTournament] = useEnrollmentViewState('invite.tournament', ""), [inviteTeam, setInviteTeam] = useEnrollmentViewState('invite.team', "");
   const tournamentSection = navigation.screen.section.startsWith('tournament-') ? navigation.screen.section.slice('tournament-'.length) as TournamentSection : null;
-  const enrollmentSection = tournamentSection || navigation.screen.section === 'tools' || (!canManageRoles && isGameRolesSection(navigation.screen.section)) ? 'history' : navigation.screen.section;
+  const enrollmentSection = tournamentSection || navigation.screen.section === 'tools' || (!canManageRoles && isGameRolesSection(navigation.screen.section)) || (!canManageAcademy && isAcademySection(navigation.screen.section)) ? 'history' : navigation.screen.section;
   function setTournamentSection(section: TournamentSection | null) {
     if (section) navigation.navigate({ section: `tournament-${section}` as EnrollmentSection, roster: null, detail: null, alignment: false });
   }
@@ -970,9 +973,11 @@ function EnrollmentDashboardContent({ token, onLogout, canManageRoles = true, us
       <nav aria-label="Administración de inscripciones" onClickCapture={() => { setPrintRoster(false); setMobileMenuOpen(false); }}>
         <div className="enrollment-sidebar-heading"><ClipboardList size={18} aria-hidden="true" />Inscripciones</div>
         <div className="enrollment-sidebar-submenu">
-          <Button aria-current={tournamentSection === null && enrollmentSection === "send" ? "page" : undefined} onClick={() => { setTournamentSection(null); setEnrollmentSection("send"); setLink(""); setError(""); setMessage(""); }}><Send size={16} aria-hidden="true" />Registrar</Button>
+          <Button aria-current={tournamentSection === null && (enrollmentSection === "send" || enrollmentSection === "academy-register") ? "page" : undefined} onClick={() => { setTournamentSection(null); setEnrollmentSection("send"); setLink(""); setError(""); setMessage(""); }}><Send size={16} aria-hidden="true" />Registrar</Button>
           <Button aria-current={tournamentSection === null && enrollmentSection === "validate" ? "page" : undefined} onClick={() => setEnrollmentSection("validate")}><ListChecks size={16} aria-hidden="true" />Validar{pendingValidationCount !== null && <span className="enrollment-validation-count" aria-label={`${pendingValidationCount} inscripciones pendientes de validar`}>{pendingValidationCount}</span>}</Button>
           <Button aria-current={tournamentSection === null && enrollmentSection === "history" ? "page" : undefined} onClick={() => { setTournamentSection(null); setEnrollmentSection("history"); setError(""); setMessage(""); }}><ClipboardList size={16} aria-hidden="true" />Sábana</Button>
+          {canManageAcademy && <Button aria-current={enrollmentSection === "academy-attendance" ? "page" : undefined}
+            onClick={() => setEnrollmentSection("academy-attendance")}><CalendarDays size={16} aria-hidden="true" />Asistencia academia</Button>}
         </div>
         {canManageRoles && <><div className="enrollment-sidebar-heading"><CalendarDays size={18} aria-hidden="true" />Roles de juego</div>
         <div className="enrollment-sidebar-submenu">
@@ -1000,7 +1005,7 @@ function EnrollmentDashboardContent({ token, onLogout, canManageRoles = true, us
       </nav>
     </aside>
     <div className="operator-page">
-      <header className="operator-header enrollment-admin-header no-print">{mobileViewport && <Button ref={menuButtonRef} type="button" className="enrollment-menu-open" aria-label="Abrir secciones" aria-expanded={mobileMenuOpen} aria-controls="enrollment-sections-menu" onClick={() => setMobileMenuOpen(true)}><Menu size={20} /></Button>}<h1>{rosterTeam ? (alignmentSheet ? "Hoja de alineación · " : "Sábana · ") + rosterTeam.name : tournamentSection === "create" ? "Crear torneo" : tournamentSection === "team-create" ? "Crear equipo" : tournamentSection === "teams" ? "Equipos" : tournamentSection === "overview" ? "Torneos" : enrollmentSection === "validate" ? "Validar" : enrollmentSection === "permits" ? "Permisos" : enrollmentSection === "send" ? "Registrar" : enrollmentSection === "withdraw" ? "Nueva baja" : enrollmentSection === "withdraw-history" ? "Histórico de bajas" : enrollmentSection === "sanction-new" ? "Nueva sanción" : enrollmentSection === "commission" ? "Comisión disciplinaria" : enrollmentSection === "blacklist" ? "Lista negra" : enrollmentSection === "players" ? "Jugadores" : enrollmentSection === "game-roles-planner" ? "Programar jornada" : enrollmentSection === "game-roles-schedule" ? "Horarios" : enrollmentSection === "game-roles" ? "Roles de juego" : "Sábana"}</h1><div>
+      <header className="operator-header enrollment-admin-header no-print">{mobileViewport && <Button ref={menuButtonRef} type="button" className="enrollment-menu-open" aria-label="Abrir secciones" aria-expanded={mobileMenuOpen} aria-controls="enrollment-sections-menu" onClick={() => setMobileMenuOpen(true)}><Menu size={20} /></Button>}<h1>{rosterTeam ? (alignmentSheet ? "Hoja de alineación · " : "Sábana · ") + rosterTeam.name : tournamentSection === "create" ? "Crear torneo" : tournamentSection === "team-create" ? "Crear equipo" : tournamentSection === "teams" ? "Equipos" : tournamentSection === "overview" ? "Torneos" : enrollmentSection === "validate" ? "Validar" : enrollmentSection === "permits" ? "Permisos" : enrollmentSection === "academy-register" ? "Registrar academia" : enrollmentSection === "academy-attendance" ? "Asistencia academia" : enrollmentSection === "send" ? "Registrar" : enrollmentSection === "withdraw" ? "Nueva baja" : enrollmentSection === "withdraw-history" ? "Histórico de bajas" : enrollmentSection === "sanction-new" ? "Nueva sanción" : enrollmentSection === "commission" ? "Comisión disciplinaria" : enrollmentSection === "blacklist" ? "Lista negra" : enrollmentSection === "players" ? "Jugadores" : enrollmentSection === "game-roles-planner" ? "Programar jornada" : enrollmentSection === "game-roles-schedule" ? "Horarios" : enrollmentSection === "game-roles" ? "Roles de juego" : "Sábana"}</h1><div>
         <Button aria-label="Cerrar sesión" title="Cerrar sesión" onClick={() => {
           if (roleReminders) void roleReminders.clear().finally(onLogout).catch(() => undefined);
           else onLogout();
@@ -1023,9 +1028,14 @@ function EnrollmentDashboardContent({ token, onLogout, canManageRoles = true, us
           onUpdateRegistration={unsupportedAction} onCreateMatch={unsupportedAction} onUpdateMatch={unsupportedAction} />
       </Card> : enrollmentSection === "game-roles-planner" ? <GameRolePlanner token={token} userId={userId} tournaments={catalog.tournaments} sites={catalog.sites}
         onOpenMatrix={() => setEnrollmentSection("game-roles")} /> : isGameRolesSection(enrollmentSection) ? <GameRoles token={token} showSchedule={enrollmentSection === "game-roles-schedule"}
-        onOpenSchedule={() => setEnrollmentSection("game-roles-schedule")} onOpenMatrix={() => setEnrollmentSection("game-roles")} tournaments={catalog.tournaments} sites={catalog.sites} loading={catalogBusy} onTeamCreated={() => { void loadCatalog().catch(() => undefined); }} /> : enrollmentSection === "validate" ? <EnrollmentApproval token={token} onPendingCount={updatePendingCount} onChanged={()=>{setRosterRevision(r=>r+1);void loadCatalog().catch(()=>undefined)}} /> : enrollmentSection === "permits" ? <EnrollmentPermits token={token} catalog={catalog} /> : enrollmentSection === "players" ? <PlayersDirectory token={token} revision={rosterRevision} /> : (enrollmentSection === "commission" || enrollmentSection === "blacklist") ? <DisciplinaryRecords key={enrollmentSection} token={token} mode={enrollmentSection} revision={rosterRevision} /> : enrollmentSection === "sanction-new" ? <NewSanction token={token} catalog={catalog} /> : enrollmentSection === "withdraw-history" ? <WithdrawalHistory token={token} revision={rosterRevision} renderSignature={(document, name) => <PrivateImage document={document} token={token} alt={`Firma de la baja de ${name}`} />} /> : (enrollmentSection === "send" || enrollmentSection === "withdraw") ?
+        onOpenSchedule={() => setEnrollmentSection("game-roles-schedule")} onOpenMatrix={() => setEnrollmentSection("game-roles")} tournaments={catalog.tournaments} sites={catalog.sites} loading={catalogBusy} onTeamCreated={() => { void loadCatalog().catch(() => undefined); }} /> : enrollmentSection === "academy-register" ? <>
+        <div className="academy-actions"><Button onClick={() => setEnrollmentSection("send")}>Inscribir liga</Button></div>
+        <AcademyRegistration token={token} onAttendance={() => setEnrollmentSection("academy-attendance")} />
+      </> : enrollmentSection === "academy-attendance" ? <AcademyAttendance token={token} /> : enrollmentSection === "validate" ? <EnrollmentApproval token={token} onPendingCount={updatePendingCount} onChanged={()=>{setRosterRevision(r=>r+1);void loadCatalog().catch(()=>undefined)}} /> : enrollmentSection === "permits" ? <EnrollmentPermits token={token} catalog={catalog} /> : enrollmentSection === "players" ? <PlayersDirectory token={token} revision={rosterRevision} /> : (enrollmentSection === "commission" || enrollmentSection === "blacklist") ? <DisciplinaryRecords key={enrollmentSection} token={token} mode={enrollmentSection} revision={rosterRevision} /> : enrollmentSection === "sanction-new" ? <NewSanction token={token} catalog={catalog} /> : enrollmentSection === "withdraw-history" ? <WithdrawalHistory token={token} revision={rosterRevision} renderSignature={(document, name) => <PrivateImage document={document} token={token} alt={`Firma de la baja de ${name}`} />} /> : (enrollmentSection === "send" || enrollmentSection === "withdraw") ?
       <Card as="section" className="operator-controls no-print">
         <h2>{enrollmentSection === "withdraw" ? "Nueva baja" : "Registrar"}</h2>
+        {canManageAcademy && enrollmentSection === "send" &&
+          <div className="academy-actions"><Button type="button" onClick={() => setEnrollmentSection("academy-register")}><UserPlus size={16} aria-hidden="true" />Inscribir academia</Button></div>}
         <form onSubmit={invite} className="control-grid">
           <Label>Torneo<NativeSelect required value={inviteTournament} disabled={catalogBusy || busy}
             onChange={event => chooseTournament(event.target.value)}><option value="">Selecciona un torneo</option>

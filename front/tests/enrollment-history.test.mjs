@@ -80,9 +80,13 @@ test('one traversal restores once despite popstate/hashchange, including repeate
   nav.dispose();
 });
 test('the actual application accepts enrollment subroutes and mounts user-scoped history', () => {
+  const entry = readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8');
+  const portal = readFileSync(new URL('../src/features/enrollments/EnrollmentApplication.tsx', import.meta.url), 'utf8');
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   const dashboard = readFileSync(new URL('../src/features/enrollments/PlayerEnrollment.tsx', import.meta.url), 'utf8');
-  assert.match(app, /enrollmentAdmin=\{[^}]*isEnrollmentAdminHash\(hash\)\}/);
+  assert.match(entry, /isEnrollmentAdminHash\(hash\)[^\n]*<EnrollmentApplication/);
+  assert.ok(portal.includes('userId={user.id}'));
+  assert.ok(portal.includes('canManageAcademy={canManageAcademy(user)}'));
   assert.ok(app.includes('userId={currentUser.id}'));
   assert.ok(dashboard.includes('<EnrollmentNavigation'));
   assert.ok(dashboard.includes('navigation.navigate({ roster: item.id'));

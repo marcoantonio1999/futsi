@@ -1011,6 +1011,16 @@ class FaceStationDevice(TimestampedModel):
         return f"{self.name} - {self.site.name}"
 
 
+class AcademyAttendanceSnapshot(models.Model):
+    device = models.OneToOneField(FaceStationDevice, on_delete=models.CASCADE, related_name="academy_snapshot")
+    through = models.DateField()
+    captured_at = models.DateTimeField()
+    roster = models.JSONField(default=dict)
+
+    class Meta:
+        db_table = "academy_attendance_snapshots"
+
+
 class FaceStationEventStatus(models.TextChoices):
     SYNCED = "synced", "Sincronizado"
     NO_SESSION = "no_session", "Sin sesion"

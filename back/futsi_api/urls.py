@@ -16,6 +16,9 @@ from core.api.disciplinary import DisciplinaryHistoryView, BlacklistView, Blackl
 from core.api.sanction_appeals import SanctionAppealView, SanctionDecisionView
 from core.api.enrollment_delegate import EnrollmentDelegateView
 from core.api.enrollment_players import EnrollmentPlayersView
+from core.api.enrollment_academy import (
+    AcademyAttendanceView, AcademyEnrollmentView, AcademyPhotoView, FaceStationAcademySnapshotView,
+)
 from core.api.game_roles import GameRoleMatrixView, GameRoleShareView, GameRoleTeamNotesView, PublicGameRoleView
 
 from core.api.automatic_attendance import (
@@ -117,6 +120,9 @@ urlpatterns = [
     path("api/player-enrollments/game-roles/<int:tournament_id>/rounds/<int:round_id>/share/", GameRoleShareView.as_view()),
     path("api/public/game-roles/<str:token>/", PublicGameRoleView.as_view()),
     path("api/player-enrollments/players/", EnrollmentPlayersView.as_view()),
+    path("api/enrollment-academy/", AcademyEnrollmentView.as_view()),
+    path("api/enrollment-academy/<int:site_id>/attendance/", AcademyAttendanceView.as_view()),
+    path("api/enrollment-academy/photos/<int:student_id>/", AcademyPhotoView.as_view()),
     path("api/player-enrollments/teams/<int:pk>/deletion-preview/", EnrollmentTeamDeletionView.as_view()),
     path("api/player-enrollments/teams/<int:pk>/delegate/", EnrollmentDelegateView.as_view()),
     path("api/player-enrollments/teams/<int:pk>/", EnrollmentTeamDeletionView.as_view()),
@@ -188,6 +194,7 @@ urlpatterns = [
     path("api/unknown-attendance/captures/<str:capture_id>/image/", UnknownAttendanceCaptureImageView.as_view()),
     path("api/unknown-attendance/faces/<path:object_path>", UnknownAttendanceLocalFaceImageView.as_view()),
     path("api/face-station/bootstrap/", FaceStationBootstrapView.as_view()),
+    path("api/face-station/academy-snapshot/", FaceStationAcademySnapshotView.as_view()),
     path("api/face-station/heartbeat/", FaceStationHeartbeatView.as_view()),
     path("api/face-station/events/batch/", FaceStationEventBatchView.as_view()),
     path("api/face-station/unknowns/register/", FaceStationUnknownRegisterView.as_view()),

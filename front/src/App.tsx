@@ -3,6 +3,7 @@ import "leaflet/dist/leaflet.css";
 import { canUseSoccerWa, isSoccerWa } from "./appBrand";
 import { LogOut, RefreshCw } from "lucide-react";
 import { roleLabels } from "./appState";
+import { canManageAcademy } from "./features/enrollments/enrollmentHistory";
 import { AppSkeleton } from "./components/loading/AppSkeleton";
 import { ThemeToggle } from "./components/layout/ThemeToggle";
 import { useFutsiData } from "./hooks/useFutsiData";
@@ -90,7 +91,7 @@ function FutsiApplication() {
   const enrollmentAdminRole = ["admin", "owner", "dev"].includes(currentUser.role);
   const canManageRoles = enrollmentAdminRole || (currentUser.section_permissions?.includes("game_roles_manage") ?? false);
   if (!isSoccerWa && enrollmentOnly) {
-    return <Suspense fallback={<AppSkeleton />}><EnrollmentDashboard userId={currentUser.id} token={token} onLogout={logout} canManageRoles={canManageRoles} /></Suspense>;
+    return <Suspense fallback={<AppSkeleton />}><EnrollmentDashboard userId={currentUser.id} token={token} onLogout={logout} canManageAcademy={canManageAcademy(currentUser)} canManageRoles={canManageRoles} /></Suspense>;
   }
 
   if (isSoccerWa && !canUseSoccerWa(currentUser)) {
