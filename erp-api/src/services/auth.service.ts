@@ -43,8 +43,8 @@ export class AuthService {
 
   async login(email: string, password: string) {
     const emailNormalizado = email.trim().toLowerCase();
-    const usuario = await db.usuario.findFirst({
-      where: { email: { equals: emailNormalizado, mode: 'insensitive' } },
+    const candidatos = await db.usuario.findMany({
+      where: { activo: true, email: { equals: emailNormalizado, mode: 'insensitive' } },
       select: {
         id: true,
         email: true,
@@ -57,12 +57,16 @@ export class AuthService {
       },
     });
 
-    if (!usuario || !usuario.activo) {
-      throw httpError('Credenciales inválidas.', 401);
+    // Hay dos perfiles con el mismo correo normalizado. No elegir por orden de consulta.
+    const coincidencias = [];
+    for (const candidato of candidatos) {
+      if (await bcrypt.compare(password, candidato.password)) coincidencias.push(candidato);
     }
-
-    const passwordValida = await bcrypt.compare(password, usuario.password);
-    if (!passwordValida) {
+    const usuario = coincidencias.length === 1 ? coincidencias[0]
+      : coincidencias.find(c => c.email === email.trim());
+    if (!usuario) throw httpError('Credenciales inválidas.', 401);
+    const cuentas = await db.$queryRaw`SELECT erp_id FROM erp_bpower_20261218.erp_login_accounts WHERE erp_id = ${usuario.id}`;
+    if (!Array.isArray(cuentas) || !cuentas.length) {
       throw httpError('Credenciales inválidas.', 401);
     }
 
@@ -78,32 +82,10 @@ export class AuthService {
         sedeId: usuario.sedeId,
       },
       secret,
-      { expiresIn: jwtExpiresIn(), algorithm: 'HS256' }
+      { expiresIn: jwtExpiresIn(), algorithm: 'HS256', audience: 'erp-bpower', issuer: 'erp-login' }
     );
 
-    const permisos = await this.permisosService.obtenerPermisosEfectivos(
-      usuario.id,
-      usuario.rol,
-      (
-        await db.usuario.findUnique({
-          where: { id: usuario.id },
-          select: { permisosPersonalizados: true },
-        })
-      )?.permisosPersonalizados ?? false
-    );
-
-    return {
-      token,
-      usuario: {
-        id: usuario.id,
-        email: usuario.email,
-        nombre: usuario.nombre,
-        rol: usuario.rol,
-        sedeId: usuario.sedeId,
-        esSuperUsuario: usuario.esSuperUsuario === true,
-        permisos,
-      },
-    };
+    return {token};
   }
 
   private async toMiPerfil(

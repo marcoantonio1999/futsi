@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth.middleware.js';
-import { MisPermisosQuerySchema, UpdateMiPasswordSchema } from '../schema/auth.schema.js';
+import { LoginSchema, MisPermisosQuerySchema, UpdateMiPasswordSchema } from '../schema/auth.schema.js';
+import { loginRateLimit } from '../middleware/rateLimit.middleware.js';
 import { AuthService } from '../services/auth.service.js';
 import { asyncHandler, successResponse } from '../utils/asyncHandler.js';
 import { httpError } from '../utils/httpError.js';
@@ -8,6 +9,12 @@ import { httpError } from '../utils/httpError.js';
 
 const router = Router();
 const authService = new AuthService();
+
+router.post('/login', loginRateLimit, asyncHandler(async (req, res) => {
+  const {email, password} = LoginSchema.parse(req.body);
+  const {token} = await authService.login(email, password);
+  successResponse(res, {token});
+}));
 
 /**
  * GET /api/v1/auth/me — perfil del usuario autenticado
