@@ -50,6 +50,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const unregister = registerAuthLogoutHandler(() => {
+      window.parent.postMessage({erpLogout:true}, location.origin);
       setSession(null);
       setStatus('unauthenticated');
     });
