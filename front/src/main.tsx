@@ -4,6 +4,7 @@ import { reportBrowserError } from "./appErrors";
 import "./styles.css";
 import { isEnrollmentAdminHash } from "./features/enrollments/enrollmentHistory";
 
+const ErpPortal = React.lazy(() => import("./features/erp/ErpPortal"));
 const App = React.lazy(() => import("./App"));
 const EnrollmentApplication = React.lazy(() => import("./features/enrollments/EnrollmentApplication"));
 const PublicEnrollment = React.lazy(() => import("./features/enrollments/PlayerEnrollment").then(module => ({ default: module.PublicPlayerEnrollment })));
@@ -21,6 +22,9 @@ function Application() {
   const brand = import.meta.env.VITE_APP_BRAND;
   let screen = <App />;
   if (brand !== "soccerwa") {
+    if (hash === "#/erp" || hash.startsWith("#/erp/")) {
+      return <React.Suspense fallback={<main>Cargando ERP…</main>}><ErpPortal /></React.Suspense>;
+    }
     if (hash.startsWith("#/inscripcion/")) screen = <PublicEnrollment key={hash} invitation={hash.slice("#/inscripcion/".length)} />;
     else if (hash.startsWith("#/baja/")) screen = <PublicWithdrawal key={hash} invitation={hash.slice("#/baja/".length)} />;
     else if (hash.startsWith("#/permiso/")) screen = <PublicPermit key={hash} invitation={hash.slice("#/permiso/".length)} />;

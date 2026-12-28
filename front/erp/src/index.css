@@ -1,0 +1,73 @@
+@import "tailwindcss";
+
+@media (max-width: 1023px) {
+  #erp-nav {
+    position: absolute;
+    inset: 100% 0 auto 0;
+    background: white;
+    padding: 12px;
+    box-shadow: 0 18px 30px #10233b22;
+    max-height: 70dvh;
+    overflow-y: auto;
+  }
+  #erp-nav > div, #erp-nav > div > div:first-child {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  #erp-nav button { min-height: 44px; width: 100%; }
+  #erp-nav button > span.hidden { display: inline; }
+  #erp-nav .absolute { position: static; }
+  #app-root-container main > div { overflow-x: auto; }
+}
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  /* B-Power — paleta neutra con acento azul (compat: clases betis-* existentes) */
+  --color-betis-green: #2563eb;
+  --color-betis-dark: #1e293b;
+  --color-betis-deep: #0f172a;
+  --color-betis-darkest: #020617;
+
+  --color-brand-accent: #2563eb;
+  --color-brand-accent-soft: #eff6ff;
+  --color-brand-surface: #ffffff;
+  --color-brand-muted: #64748b;
+  --color-brand-border: #e2e8f0;
+  --color-brand-canvas: #f8fafc;
+}
+
+/* Montos: captura libre, sin flechas de incrementar o disminuir. */
+#montos-ingreso-view input[type='number'] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+#montos-ingreso-view input[type='number']::-webkit-outer-spin-button,
+#montos-ingreso-view input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+  display: none;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--color-brand-canvas);
+  color: #0f172a;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Encabezados de módulo (cards internas) */
+.shell-page-header {
+  background: linear-gradient(135deg, #0f172a 0%, #1e293b 55%, #334155 100%);
+  color: #f8fafc;
+}
+
+.shell-card {
+  background: #ffffff;
+  border: 1px solid var(--color-brand-border);
+  border-radius: 1rem;
+  box-shadow: 0 1px 2px rgb(15 23 42 / 0.04), 0 8px 24px rgb(15 23 42 / 0.04);
+}

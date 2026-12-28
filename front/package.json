@@ -7,7 +7,7 @@
     "dev": "vite",
     "dev:face-station": "vite --config vite.face-station.config.ts",
     "typecheck": "tsc --noEmit",
-    "build": "vite build",
+    "build": "vite build && node build-erp.mjs",
     "build:face-station": "vite build --config vite.face-station.config.ts",
     "build:android": "vite build --base ./ --mode android",
     "preview": "vite preview",

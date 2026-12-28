@@ -1,4 +1,5 @@
 from core.api.enrollment_permits import EnrollmentPermitView, EnrollmentPermitPhotoView, EnrollmentPermitInvitationView, PublicEnrollmentPermitView
+from core.api.erp import ErpSessionView
 from django.contrib import admin
 from django.urls import include, path
 from core.api.veronica import VeronicaConsoleView, VeronicaWeeklyStatsView
@@ -156,6 +157,7 @@ urlpatterns = [
     path("health/whatsapp/", whatsapp_health),
     path("health/whatsapp/meta/", meta_whatsapp_health),
     path("admin/", admin.site.urls),
+    path("api/erp/session/", ErpSessionView.as_view()),
     path("api/auth/login/", LoginView.as_view()),
     path("api/auth/logout/", LogoutView.as_view()),
     path("api/auth/me/", MeView.as_view()),

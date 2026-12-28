@@ -23,6 +23,8 @@ export function AdminShellHeader({ token, onOpenChats, user, businessScope, canT
         <h1 className="truncate text-base font-semibold sm:text-xl">{effectiveActiveTabMeta?.label || "Dashboard"}</h1>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
+        {!isSoccerWa && user.role === "admin" && [1,447].includes(user.id) &&
+          <a href="#/erp" className="hidden lg:flex min-h-11 min-w-11 items-center justify-center rounded-md bg-emerald-800 px-2 text-xs font-semibold text-white">ERP</a>}
         {!isSoccerWa && ["admin", "owner", "dev"].includes(user.role) && <a href="#/admin/inscripciones" className="rounded-md border border-emerald-200 px-2 py-2 text-xs font-semibold text-emerald-800">Inscripciones</a>}
         {!isSoccerWa && <button className={buttonClass} onClick={() => { onRefresh(); window.dispatchEvent(new Event("futsi:refresh-attention")); }} aria-label="Actualizar" title="Actualizar" type="button"><RefreshCw size={16} /></button>}
         <AttentionNotifications token={token} user={user} onOpenChats={onOpenChats} />
@@ -33,12 +35,15 @@ export function AdminShellHeader({ token, onOpenChats, user, businessScope, canT
         </div>
         <button className={buttonClass + " hidden sm:grid"} onClick={onLogout} aria-label="Salir" type="button"><LogOut size={16} /></button>
       </div>
-      {!isSoccerWa && <label className="flex w-full items-center gap-2 border-t border-zinc-100 pt-2 text-xs text-zinc-500 lg:order-first lg:w-auto lg:border-0 lg:pr-3 lg:pt-0">
+      {!isSoccerWa && <div className="basis-full h-0 -my-1 lg:hidden" />}
+      {!isSoccerWa && <label className="flex min-w-0 flex-1 items-center gap-2 border-t border-zinc-100 pt-2 text-xs text-zinc-500 lg:order-first lg:flex-none lg:w-auto lg:border-0 lg:pr-3 lg:pt-0">
         Área
         {canToggleAdultDashboard ? <select aria-label="Área de trabajo" value={businessScope} onChange={event => onSwitchScope(event.target.value as BusinessScope)} className="min-h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs font-semibold text-zinc-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100">
           <option value="academy">Academia</option><option value="adult">Liga adultos</option>
         </select> : <span className="font-semibold">{businessScope === "adult" ? "Liga adultos" : "Academia"}</span>}
       </label>}
+      {!isSoccerWa && user.role === "admin" && [1,447].includes(user.id) &&
+        <a href="#/erp" className="flex min-h-11 min-w-11 items-center justify-center rounded-md bg-emerald-800 px-2 text-xs font-semibold text-white lg:hidden">ERP</a>}
     </div>
   </header>;
 }
