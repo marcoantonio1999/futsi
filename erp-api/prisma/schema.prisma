@@ -1,0 +1,1773 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// ==========================================
+// MÓDULO 1: SEDES / FILIALES Y ROLES
+// ==========================================
+
+model Sede {
+  id        String   @id @default(uuid())
+  nombre    String   @unique // Ej. "Sede Mérida - Canek"
+  direccion String?
+  activo    Boolean  @default(true)
+  fechaActivacion    DateTime?
+  fechaDesactivacion DateTime?
+  /// Último número de usuario entregado a un jugador de esta sede.
+  ultimoNumeroUsuario Int @default(0)
+  /// Tarifas del curso de verano de la sede (un solo curso por sede).
+  precioInscripcionCv Decimal @default(0.00) @db.Decimal(10, 2)
+  precioSemanalCv     Decimal @default(0.00) @db.Decimal(10, 2)
+  precioDiarioCv      Decimal @default(0.00) @db.Decimal(10, 2)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  usuarios              Usuario[]
+  grupos                Grupo[]
+  gastos                Gasto[]
+  movimientosFinancieros MovimientoFinanciero[]
+  torneos               Torneo[]
+  montosClaveIngreso    MontoClaveIngreso[]
+  montosDescuento       MontoDescuento[]
+  montosDescuentoTorneo MontoDescuentoTorneo[]
+  montosTipoTorneo      MontoTipoTorneo[]
+  montosNominaCoach     MontoNominaCoach[]
+  montosNominaAdmin     MontoNominaAdmin[]
+  clavesIngreso         ClaveIngreso[]
+  tiposDescuento        TipoDescuento[]
+  tiposTorneo           TipoTorneo[]
+  inputs                Input[]
+  outputs               Output[]
+  cursosVerano          CursoVerano[]
+  horariosEntrenamiento HorarioEntrenamiento[]
+  notasPago             NotaPago[]
+  notasPagoUnificadas   NotaPagoUnificada[]
+  gruposCobro           GrupoCobro[]
+  verificacionesDescuento VerificacionDescuentoPago[]
+  historialDeudaBaja    HistorialDeudaBaja[]
+  clientesRentaCancha   ClienteRentaCancha[]
+  pagosRentaCancha      PagoRentaCancha[]
+  solicitudesCancelacion SolicitudCancelacion[]
+  pagosPrecarga         PagoPrecarga[]
+}
+
+model Usuario {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  nombre    String
+  password  String   
+  rol       Rol      @default(COORDINADOR) // ADMIN, CONTADOR, COORDINADOR, ENTRENADOR, CAJERO, GERENTE_ZONA
+  sedeId    String?  
+  sede      Sede?    @relation(fields: [sedeId], references: [id])
+  activo    Boolean  @default(true)
+  permisosPersonalizados Boolean @default(false)
+  /// Solo superusuarios pueden resetear y ver contraseñas temporales de otros.
+  esSuperUsuario Boolean @default(false)
+  /// Clave personal (bcrypt) de ADMIN/COORDINADOR para autorizar cancelaciones y descuentos.
+  claveAutorizacionHash String?
+  /// Misma clave cifrada (AES) para que el titular pueda consultarla en la plataforma.
+  claveAutorizacionCifrada String?
+  claveAutorizacionActualizadaAt DateTime?
+  createdAt DateTime @default(now())
+
+  // Auditoría: Relaciones cruzadas obligatorias para saber quién movió los datos
+  pagosRegistrados         Pago[]                 @relation("CreadorPago")
+  notasPagoRegistradas     NotaPago[]             @relation("CreadorNotaPago")
+  notasPagoUnificadasRegistradas NotaPagoUnificada[] @relation("CreadorNotaPagoUnificada")
+  pagosCursoVerano         PagoCursoVerano[]      @relation("CreadorPagoCursoVerano")
+  gruposCobroCreados       GrupoCobro[]           @relation("CreadorGrupoCobro")
+  asistenciasRegistradas   Asistencia[]           @relation("CreadorAsistencia")
+  movimientosRegistrados   MovimientoFinanciero[] @relation("CreadorMovimiento")
+  pagosTorneoRegistrados   PagoTorneoEquipo[]     @relation("CreadorPagoTorneo")
+  pagosRentaCanchaRegistrados PagoRentaCancha[]   @relation("CreadorPagoRentaCancha")
+  justificacionesAdeudo    JustificacionAdeudoAlumno[] @relation("JustificadorAdeudo")
+  justificacionesPago      JustificacionPago[]         @relation("JustificadorPago")
+  montosClaveIngreso       MontoClaveIngreso[]         @relation("ConfiguradorMontoClave")
+  montosDescuento          MontoDescuento[]            @relation("ConfiguradorMontoDescuento")
+  montosDescuentoTorneo    MontoDescuentoTorneo[]      @relation("ConfiguradorMontoDescuentoTorneo")
+  montosDescuentoCursoVerano MontoDescuentoCursoVerano[] @relation("ConfiguradorMontoDescuentoCursoVerano")
+  montosTipoTorneo         MontoTipoTorneo[]           @relation("ConfiguradorMontoTipoTorneo")
+  montosNominaCoach        MontoNominaCoach[]          @relation("NominaCoachEntrenador")
+  montosNominaCoachConfig  MontoNominaCoach[]          @relation("ConfiguradorMontoNominaCoach")
+  montosNominaAdmin        MontoNominaAdmin[]          @relation("NominaAdminUsuario")
+  montosNominaAdminConfig  MontoNominaAdmin[]          @relation("ConfiguradorMontoNominaAdmin")
+  permisos                 PermisoUsuario[]
+  comentariosRevision      Comentario[]                @relation("AutorComentario")
+  asignacionesEntrenador   AsignacionEntrenador[]      @relation("AsignacionesEntrenador")
+  logrosCompeticion        LogroCompeticion[]          @relation("LogrosEntrenador")
+  clavesAutorizacionCreadas ClaveAutorizacionAdmin[]   @relation("ClavesAutorizacionCreadas")
+  clavesAutorizacionUsadas  ClaveAutorizacionAdmin[]   @relation("ClavesAutorizacionUsadas")
+  pagosCancelados          PagoCancelacion[]           @relation("CanceladorPago")
+  pagosCancelacionAutorizados PagoCancelacion[]        @relation("AutorizadorCancelacionPago")
+  verificacionesDescuentoSolicitadas VerificacionDescuentoPago[] @relation("SolicitanteVerificacionDescuento")
+  verificacionesDescuentoAutorizadas VerificacionDescuentoPago[] @relation("AutorizadorVerificacionDescuento")
+  bajasCatalogoRealizadas            RegistroBajaCatalogo[]      @relation("BajasCatalogoRealizadas")
+  historialesDeudaBaja               HistorialDeudaBaja[]        @relation("CreadorHistorialDeudaBaja")
+  solicitudesCancelacionSolicitadas  SolicitudCancelacion[]      @relation("SolicitanteCancelacion")
+  solicitudesCancelacionResueltas    SolicitudCancelacion[]      @relation("ResolutorCancelacion")
+  notificacionesInApp                NotificacionInApp[]
+  pagosPrecargaRegistrados           PagoPrecarga[]              @relation("CreadorPagoPrecarga")
+  pagosPrecargaConfirmados           PagoPrecarga[]              @relation("ConfirmadorPagoPrecarga")
+}
+
+model PermisoUsuario {
+  id        String   @id @default(uuid())
+  usuarioId String
+  usuario   Usuario  @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  codigo    String   @db.VarChar(50)
+  createdAt DateTime @default(now())
+
+  @@unique([usuarioId, codigo])
+  @@index([usuarioId])
+}
+
+enum Rol {
+  ADMIN
+  CONTADOR
+  COORDINADOR
+  ENTRENADOR
+  CAJERO
+  GERENTE_ZONA
+}
+
+// ==========================================
+// MÓDULO 2: ALUMNOS Y GRUPOS (ACADEMIAS)
+// ==========================================
+
+model Grupo {
+  id            String   @id @default(uuid())
+  nombre        String   // Ej. "Sub-15 Vespertino"
+  sedeId        String
+  sede          Sede     @relation(fields: [sedeId], references: [id])
+  tarifaMensual Decimal  @default(800.00) @db.Decimal(10, 2)
+  activo        Boolean  @default(true)
+  fechaActivacion    DateTime?
+  fechaDesactivacion DateTime?
+  createdAt     DateTime @default(now())
+
+  alumnos   Alumno[]
+  clases    Clase[]
+  movimientosFinancieros MovimientoFinanciero[]
+  horariosEntrenamiento HorarioEntrenamiento[]
+  asignacionesEntrenador AsignacionEntrenador[]
+  logrosCompeticion      LogroCompeticion[]
+  snapshotsTemporada     AlumnoTemporadaSnapshot[]
+}
+
+enum DiaSemana {
+  LUNES
+  MARTES
+  MIERCOLES
+  JUEVES
+  VIERNES
+  SABADO
+  DOMINGO
+}
+
+// Horario de entrenamiento por sede (plantilla) o por grupo (override).
+// El pase de lista solo puede editarse/desbloquearse durante esta ventana.
+model HorarioEntrenamiento {
+  id         String    @id @default(uuid())
+  sedeId     String?
+  sede       Sede?     @relation(fields: [sedeId], references: [id], onDelete: Cascade)
+  grupoId    String?
+  grupo      Grupo?    @relation(fields: [grupoId], references: [id], onDelete: Cascade)
+  diaSemana  DiaSemana
+  horaInicio String    @db.VarChar(5) // HH:mm (24h)
+  horaFin    String    @db.VarChar(5) // HH:mm (24h)
+  activo     Boolean   @default(true)
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@unique([sedeId, diaSemana])
+  @@unique([grupoId, diaSemana])
+  @@index([sedeId, activo])
+  @@index([grupoId, activo])
+}
+
+model Alumno {
+  id          String   @id @default(uuid())
+  /// No. de lista. Único dentro de la sede, no entre sedes.
+  numero      Int?
+  /// Número de cliente único (generado aleatoriamente al alta).
+  numeroCliente String @unique
+  /// Número de usuario dentro de la sede. Se asigna al alta y no se reutiliza.
+  numeroUsuario Int
+  nombre      String
+  apellido    String
+  fechaNac    DateTime?
+  tipoMiembro TipoMiembro? // S/E: socio o externo
+  padreTutor           String?  // Padre o Tutor 1
+  padreTutorEmail      String?
+  padreTutor2          String?  // Padre o Tutor 2
+  padreTutor2Telefono  String?
+  padreTutor2Email     String?
+  /// Teléfono del padre o tutor 1.
+  telefono             String?
+  clasificacionEP      String? // Columna E/P de la hoja de registro
+  fotoUrl     String?
+  esPrueba    Boolean  @default(false) // Jugador de clase muestra / prueba
+  activo      Boolean  @default(true)
+  fechaActivacion    DateTime?
+  fechaDesactivacion DateTime?
+  estatusPago EstatusMatricula @default(AL_CORRIENTE)
+  estatusInscripcion EstatusInscripcion @default(INSCRITO) // STATUS: inscrito, baja, permiso
+  /// Justificación operativa del mes (permiso/lesión). Se resetea a NO_APLICA cada mes.
+  /// INGRESO_TARDIO no se resetea.
+  justificacion TipoJustificacionAlumno @default(NO_APLICA)
+  /// YYYY-MM en el que se fijó `justificacion` (para reset automático al cambiar de mes).
+  justificacionVigenteMes String? @db.VarChar(7)
+  /// Alta o cobro marcado como ingreso tardío. Se conserva en el jugador.
+  ingresoTardio Boolean @default(false)
+  /// Si true, no se cobra Liga Local (deuda perdonada / justificada).
+  ligaLocalPerdonada Boolean @default(false)
+  grupoId     String
+  grupo       Grupo    @relation(fields: [grupoId], references: [id])
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  asistencias RegistroAsistencia[]
+  pagos       Pago[]
+  movimientosFinancieros MovimientoFinanciero[]
+  justificacionesAdeudo  JustificacionAdeudoAlumno[]
+  justificacionesPago    JustificacionPago[]
+  equiposTorneo          AlumnoEquipo[]
+  inscripcionesCursoVerano InscripcionCursoVerano[]
+  snapshotsTemporada     AlumnoTemporadaSnapshot[]
+  notasPago              NotaPago[]
+  notasPagoUnificadas    NotaPagoUnificada[]
+  gruposCobro            GrupoCobro[]
+  verificacionesDescuento VerificacionDescuentoPago[]
+  historialDeudaBaja     HistorialDeudaBaja[]
+  pagosPrecarga          PagoPrecarga[]
+
+  @@index([activo])
+  @@index([justificacion])
+  @@index([ligaLocalPerdonada])
+}
+
+// Comentarios del pase de lista de doble revisión (chequeo), ligados a la clase.
+model Comentario {
+  id        String   @id @default(uuid())
+  claseId   String
+  clase     Clase    @relation(fields: [claseId], references: [id], onDelete: Cascade)
+  texto     String
+  autorId   String
+  autor     Usuario  @relation("AutorComentario", fields: [autorId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([claseId])
+}
+
+model JustificacionAdeudoAlumno {
+  id             String   @id @default(uuid())
+  alumnoId       String
+  alumno         Alumno   @relation(fields: [alumnoId], references: [id], onDelete: Cascade)
+  mes            String   @db.VarChar(7)
+  razon          String
+  justificadoPor String
+  usuario        Usuario  @relation("JustificadorAdeudo", fields: [justificadoPor], references: [id])
+  createdAt      DateTime @default(now())
+
+  @@unique([alumnoId, mes])
+  @@index([alumnoId])
+}
+
+/// Descuento por justificación de pago (permiso/lesión) aplicado a una mensualidad.
+model JustificacionPago {
+  id                  String                  @id @default(uuid())
+  alumnoId            String
+  alumno              Alumno                  @relation(fields: [alumnoId], references: [id], onDelete: Cascade)
+  /// Mensualidad afectada (YYYY-MM).
+  mes                 String                  @db.VarChar(7)
+  /// Tipo vigente del alumno al justificar (PERMISO o LESION).
+  tipo                TipoJustificacionAlumno
+  comentarios         String
+  porcentajeDescuento Int
+  /// Monto descontado = adeudo × porcentaje / 100.
+  monto               Decimal                 @db.Decimal(10, 2)
+  justificadoPor      String
+  usuario             Usuario                 @relation("JustificadorPago", fields: [justificadoPor], references: [id])
+  createdAt           DateTime                @default(now())
+
+  @@unique([alumnoId, mes])
+  @@index([alumnoId])
+  @@index([createdAt])
+}
+
+enum TipoJustificacionAlumno {
+  NO_APLICA
+  PERMISO
+  LESION
+  INGRESO_TARDIO
+}
+
+enum EstadoVerificacionDescuento {
+  PENDIENTE
+  AUTORIZADO
+}
+
+enum TipoJustificacionCobro {
+  PERMISO
+  LESION
+  INGRESO_TARDIO
+}
+
+/// Descuento de caja pendiente de que un coordinador o administrador lo autorice.
+model VerificacionDescuentoPago {
+  id                String                      @id @default(uuid())
+  estado            EstadoVerificacionDescuento @default(PENDIENTE)
+  tipoJustificacion TipoJustificacionCobro
+  comentarios       String
+  montoDescuento    Decimal                     @db.Decimal(10, 2)
+  alumnoId          String?
+  alumno            Alumno?                     @relation(fields: [alumnoId], references: [id], onDelete: SetNull)
+  notaPagoId        String?                     @unique
+  notaPago          NotaPago?                   @relation(fields: [notaPagoId], references: [id], onDelete: Cascade)
+  movimientoId      String?
+  sedeId            String
+  sede              Sede                        @relation(fields: [sedeId], references: [id])
+  solicitadoPor     String
+  solicitante       Usuario                     @relation("SolicitanteVerificacionDescuento", fields: [solicitadoPor], references: [id])
+  autorizadoPor     String?
+  autorizador       Usuario?                    @relation("AutorizadorVerificacionDescuento", fields: [autorizadoPor], references: [id])
+  autorizadoEn      DateTime?
+  createdAt         DateTime                    @default(now())
+
+  @@index([estado, sedeId])
+  @@index([alumnoId])
+  @@index([createdAt])
+}
+
+enum EstatusMatricula {
+  AL_CORRIENTE
+  DEUDOR
+  INACTIVO
+  PAUSA_AUTORIZADA
+}
+
+enum TipoMiembro {
+  SOCIO
+  EXTERNO
+}
+
+enum EstatusInscripcion {
+  INSCRITO
+  BAJA
+  PERMISO
+  NA
+}
+
+// ==========================================
+// MÓDULO 3: ASISTENCIA INMUTABLE (Auditoría contra Fugas)
+// ==========================================
+
+model Clase {
+  id                String             @id @default(uuid())
+  grupoId           String
+  grupo             Grupo              @relation(fields: [grupoId], references: [id])
+  fecha             DateTime
+  bloqueada         Boolean            @default(false)
+  tipoPase          TipoPaseAsistencia @default(PASE_LISTA)
+  claseReferenciaId String?
+  claseReferencia   Clase?             @relation("ChequeoPaseLista", fields: [claseReferenciaId], references: [id])
+  chequeos          Clase[]            @relation("ChequeoPaseLista")
+  createdAt         DateTime           @default(now())
+
+  asistencias RegistroAsistencia[]
+  Asistencia  Asistencia[]
+  comentarios Comentario[]
+
+  @@index([grupoId, tipoPase])
+  @@index([grupoId, fecha])
+}
+
+enum TipoPaseAsistencia {
+  PASE_LISTA
+  CHEQUEO
+}
+
+model RegistroAsistencia {
+  id         String   @id @default(uuid())
+  claseId    String
+  clase      Clase    @relation(fields: [claseId], references: [id], onDelete: Cascade)
+  alumnoId   String
+  alumno     Alumno   @relation(fields: [alumnoId], references: [id])
+  asistio    Boolean
+  timestamp  DateTime @default(now())
+}
+
+model Asistencia {
+  id        String   @id @default(uuid())
+  claseId   String
+  clase     Clase    @relation(fields: [claseId], references: [id])
+  creadoPor String
+  usuario   Usuario  @relation("CreadorAsistencia", fields: [creadoPor], references: [id])
+  fechaLog  DateTime @default(now())
+}
+
+// ==========================================
+// MÓDULO 4: INGRESOS, DESCUENTOS Y CONTROL
+// ==========================================
+
+model Pago {
+  id          String      @id @default(uuid())
+  alumnoId    String
+  alumno      Alumno      @relation(fields: [alumnoId], references: [id])
+  monto       Decimal     @db.Decimal(10, 2) // PostgreSQL creará una columna NUMERIC(10,2) para evitar pérdida de centavos
+  metodoPago  MetodoPago
+  concepto    ConceptoPago
+  
+  // Auditoría rigurosa de descuentos manuales
+  descuentoAplicado Boolean @default(false)
+  montoDescuento    Decimal @default(0.00) @db.Decimal(10, 2)
+  motivoDescuento   String? 
+  
+  registradoPor     String
+  usuario           Usuario     @relation("CreadorPago", fields: [registradoPor], references: [id])
+  fechaPago         DateTime    @default(now()) 
+  conciliado        Boolean     @default(false)
+
+  // Mes de adeudo al que se aplica el cobro (YYYY-MM). Si es null, el monto
+  // entra a la bolsa y cubre meses en cascada (más antiguo → más reciente).
+  mesAplicado       String?     @db.VarChar(7)
+
+  // Vínculo al movimiento financiero que originó este pago (cuando se registró
+  // vía /movimientos). Permite deduplicar de forma determinista: en las
+  // agregaciones se cuentan los movimientos + solo los pagos sin movimientoId.
+  movimientoId      String?               @unique
+  movimiento        MovimientoFinanciero? @relation(fields: [movimientoId], references: [id])
+  grupoCobroId      String?
+  grupoCobro        GrupoCobro?           @relation(fields: [grupoCobroId], references: [id])
+  numeroAbono       Int?
+  notaPago          NotaPago?
+
+  @@index([alumnoId])
+  @@index([alumnoId, mesAplicado])
+  @@index([grupoCobroId])
+}
+
+enum OrigenNotaPago {
+  ACADEMIA
+  CURSO_VERANO
+  TORNEO
+  RENTA_CANCHA
+}
+
+enum TipoComprobanteNota {
+  PAGO
+  EGRESO
+}
+
+// Comprobante financiero generado automáticamente (cobro o egreso).
+model NotaPago {
+  id                       String         @id @default(uuid())
+  folio                    String         @unique @db.VarChar(24)
+  tipoComprobante          TipoComprobanteNota @default(PAGO)
+  origen                   OrigenNotaPago
+  sedeId                   String
+  sede                     Sede           @relation(fields: [sedeId], references: [id])
+
+  alumnoId                 String?
+  alumno                   Alumno?        @relation(fields: [alumnoId], references: [id])
+  inscripcionCursoVeranoId String?
+  inscripcionCursoVerano   InscripcionCursoVerano? @relation(fields: [inscripcionCursoVeranoId], references: [id])
+  cursoVeranoId            String?
+  cursoVerano              CursoVerano?   @relation(fields: [cursoVeranoId], references: [id])
+
+  pagoId                   String?        @unique
+  pago                     Pago?          @relation(fields: [pagoId], references: [id])
+  pagoCursoVeranoId        String?        @unique
+  pagoCursoVerano          PagoCursoVerano? @relation(fields: [pagoCursoVeranoId], references: [id])
+  pagoRentaCanchaId        String?        @unique
+  pagoRentaCancha          PagoRentaCancha? @relation(fields: [pagoRentaCanchaId], references: [id])
+  movimientoId             String?        @unique
+  movimiento               MovimientoFinanciero? @relation(fields: [movimientoId], references: [id])
+
+  grupoCobroId             String?
+  grupoCobro               GrupoCobro?    @relation(fields: [grupoCobroId], references: [id])
+  numeroAbono              Int?
+
+  clienteRentaCanchaId     String?
+  clienteRentaCancha       ClienteRentaCancha? @relation(fields: [clienteRentaCanchaId], references: [id])
+
+  concepto                 String
+  conceptoDetalle          String?
+  montoBruto               Decimal        @db.Decimal(10, 2)
+  montoDescuento           Decimal        @default(0.00) @db.Decimal(10, 2)
+  montoNeto                Decimal        @db.Decimal(10, 2)
+  metodoPago               MetodoPago
+  fechaPago                DateTime
+  pagadorNombre            String
+  cursoVeranoNombre        String?
+
+  registradoPor            String
+  usuario                  Usuario        @relation("CreadorNotaPago", fields: [registradoPor], references: [id])
+  createdAt                DateTime       @default(now())
+  /** Instantánea del ticket al momento del cobro. */
+  adeudoPendiente          Decimal?       @db.Decimal(10, 2)
+  adeudoDetalle            Json?
+  lineasTicket             Json?
+  itemsUnificados          NotaPagoUnificadaItem[]
+  verificacionDescuento    VerificacionDescuentoPago?
+  /** Si se llenó, la nota quedó cancelada pero conserva el folio. */
+  canceladaAt              DateTime?
+  motivoCancelacion        String?
+
+  @@index([sedeId, fechaPago])
+  @@index([alumnoId])
+  @@index([inscripcionCursoVeranoId])
+  @@index([origen])
+  @@index([tipoComprobante])
+  @@index([grupoCobroId])
+  @@index([clienteRentaCanchaId])
+  @@index([canceladaAt])
+}
+
+// Comprobante consolidado de varias notas (pagos o egresos). Persistido para
+// reabrirlo desde el historial de movimientos.
+model NotaPagoUnificada {
+  id              String               @id @default(uuid())
+  folio           String               @unique @db.VarChar(24)
+  tipoComprobante TipoComprobanteNota  @default(PAGO)
+  origen          OrigenNotaPago
+  sedeId          String
+  sede            Sede                 @relation(fields: [sedeId], references: [id])
+  concepto        String
+  conceptoDetalle String?
+  montoBruto      Decimal              @db.Decimal(10, 2)
+  montoDescuento  Decimal              @default(0.00) @db.Decimal(10, 2)
+  montoNeto       Decimal              @db.Decimal(10, 2)
+  metodoPago      MetodoPago
+  fechaPago       DateTime
+  pagadorNombre   String
+  cursoVeranoNombre String?
+  alumnoId        String?
+  alumno          Alumno?              @relation(fields: [alumnoId], references: [id])
+  inscripcionCursoVeranoId String?
+  inscripcionCursoVerano   InscripcionCursoVerano? @relation(fields: [inscripcionCursoVeranoId], references: [id])
+  cursoVeranoId   String?
+  cursoVerano     CursoVerano?         @relation(fields: [cursoVeranoId], references: [id])
+  registradoPor   String
+  usuario         Usuario              @relation("CreadorNotaPagoUnificada", fields: [registradoPor], references: [id])
+  createdAt       DateTime             @default(now())
+  items           NotaPagoUnificadaItem[]
+  /** Instantánea del ticket al momento del cobro (no recalcular al reimprimir). */
+  adeudoPendiente   Decimal?             @db.Decimal(10, 2)
+  adeudoDetalle     Json?
+  lineasTicket      Json?
+
+  @@index([sedeId, fechaPago])
+  @@index([tipoComprobante])
+  @@index([origen])
+}
+
+model NotaPagoUnificadaItem {
+  id               String            @id @default(uuid())
+  notaUnificadaId  String
+  notaUnificada    NotaPagoUnificada @relation(fields: [notaUnificadaId], references: [id], onDelete: Cascade)
+  notaPagoId       String
+  notaPago         NotaPago          @relation(fields: [notaPagoId], references: [id], onDelete: Cascade)
+  orden            Int               @default(0)
+
+  @@unique([notaUnificadaId, notaPagoId])
+  @@unique([notaPagoId])
+  @@index([notaUnificadaId])
+}
+
+enum EstadoGrupoCobro {
+  PENDIENTE
+  ABIERTO
+  CUBIERTO
+  CANCELADO
+}
+
+// Deuda/cobro persistido: bruto, descuento y abonos antes o durante el pago en caja.
+model GrupoCobro {
+  id                       String                    @id @default(uuid())
+  folio                    String                    @unique @db.VarChar(24)
+  origen                   OrigenNotaPago            @default(CURSO_VERANO)
+  sedeId                   String
+  sede                     Sede                      @relation(fields: [sedeId], references: [id])
+  inscripcionCursoVeranoId String?
+  inscripcionCursoVerano   InscripcionCursoVerano?   @relation(fields: [inscripcionCursoVeranoId], references: [id], onDelete: Cascade)
+  cursoVeranoId            String?
+  cursoVerano              CursoVerano?              @relation(fields: [cursoVeranoId], references: [id])
+  alumnoId                 String?
+  alumno                   Alumno?                   @relation(fields: [alumnoId], references: [id])
+  mesAplicado              String?                   @db.VarChar(7)
+  conceptoAcademia         ConceptoPago?
+  equipoTorneoId           String?
+  equipoTorneo             EquipoTorneo?             @relation(fields: [equipoTorneoId], references: [id], onDelete: Cascade)
+  clienteRentaCanchaId     String?
+  clienteRentaCancha       ClienteRentaCancha?       @relation(fields: [clienteRentaCanchaId], references: [id], onDelete: Cascade)
+  concepto                 ConceptoPagoCursoVerano?
+  conceptoTexto            String?
+  semana                   String?                   @db.VarChar(8)
+  cantidad                 Int                       @default(1)
+  fechaInicio              DateTime?                 @db.Date
+  montoBruto               Decimal                   @db.Decimal(10, 2)
+  montoDescuento           Decimal                   @default(0.00) @db.Decimal(10, 2)
+  motivoDescuento          String?
+  tipoDescuentoId          String?
+  tipoDescuento            TipoDescuento?            @relation(fields: [tipoDescuentoId], references: [id])
+  montoNeto                Decimal                   @db.Decimal(10, 2)
+  montoPagado              Decimal                   @default(0.00) @db.Decimal(10, 2)
+  descuentoEnAdeudos       Boolean                   @default(false)
+  estado                   EstadoGrupoCobro          @default(PENDIENTE)
+  registradoPor            String
+  usuario                  Usuario                   @relation("CreadorGrupoCobro", fields: [registradoPor], references: [id])
+  createdAt                DateTime                  @default(now())
+  updatedAt                DateTime                  @updatedAt
+  pagosAcademia            Pago[]
+  pagosCursoVerano         PagoCursoVerano[]
+  pagosTorneo              PagoTorneoEquipo[]
+  pagosRentaCancha         PagoRentaCancha[]
+  notasPago                NotaPago[]
+
+  @@index([inscripcionCursoVeranoId, estado])
+  @@index([cursoVeranoId])
+  @@index([alumnoId, estado])
+  @@index([equipoTorneoId, estado])
+  @@index([clienteRentaCanchaId, estado])
+  @@index([sedeId, origen, estado])
+  @@index([folio])
+}
+
+enum MetodoPago {
+  EFECTIVO
+  TRANSFERENCIA
+  TARJETA
+}
+
+enum ConceptoPago {
+  MENSUALIDAD
+  INSCRIPCION
+  UNIFORME
+  SANCION
+  OTRO
+}
+
+// ==========================================
+// MÓDULO 5: GASTOS DE OPERACIÓN
+// ==========================================
+
+model Gasto {
+  id          String   @id @default(uuid())
+  sedeId      String
+  sede        Sede     @relation(fields: [sedeId], references: [id])
+  monto       Decimal  @db.Decimal(10, 2)
+  concepto    String   
+  comprobante String?  // URL o path de la foto del ticket
+  fechaGasto  DateTime
+  createdAt   DateTime @default(now())
+}
+
+// ==========================================
+// MÓDULO 6: MOVIMIENTOS FINANCIEROS (CAJA)
+// ==========================================
+
+enum TipoMovimientoFinanciero {
+  INGRESO
+  EGRESO
+  DESCUENTO
+  NOMINA
+  GASTO
+  APORTACION
+  RETIRO
+}
+
+model MovimientoFinanciero {
+  id            String                   @id @default(uuid())
+  tipo          TipoMovimientoFinanciero
+  categoria     String
+  concepto      String
+  clave         String?
+  nombre        String?
+  monto         Decimal                  @db.Decimal(10, 2)
+  fecha         DateTime
+  metodoPago    MetodoPago               @default(EFECTIVO)
+  recibo        String?
+  responsable   String?
+  conciliado    Boolean                  @default(false)
+
+  sedeId        String
+  sede          Sede                     @relation(fields: [sedeId], references: [id])
+  grupoId       String?
+  grupo         Grupo?                   @relation(fields: [grupoId], references: [id])
+  jugadorId     String?
+  jugador       Alumno?                  @relation(fields: [jugadorId], references: [id])
+  // Vínculo opcional al equipo de torneo, para los ingresos de torneo
+  // distintos a la mensualidad (otros ingresos). Permite su historial.
+  equipoTorneoId String?
+  equipoTorneo   EquipoTorneo?           @relation(fields: [equipoTorneoId], references: [id])
+  // Vínculo opcional al curso de verano, para el historial de ingresos/gastos.
+  cursoVeranoId  String?
+  cursoVerano    CursoVerano?            @relation(fields: [cursoVeranoId], references: [id])
+  inscripcionCursoVeranoId String?
+  inscripcionCursoVerano   InscripcionCursoVerano? @relation(fields: [inscripcionCursoVeranoId], references: [id])
+  clienteRentaCanchaId String?
+  clienteRentaCancha   ClienteRentaCancha? @relation(fields: [clienteRentaCanchaId], references: [id])
+
+  registradoPor String
+  usuario       Usuario                  @relation("CreadorMovimiento", fields: [registradoPor], references: [id])
+  createdAt     DateTime                 @default(now())
+
+  pagoVinculado       Pago?
+  pagoTorneoVinculado PagoTorneoEquipo?
+  pagoCursoVeranoVinculado PagoCursoVerano?
+  pagoRentaCanchaVinculado PagoRentaCancha?
+  notaPago            NotaPago?
+
+  @@index([sedeId, fecha])
+  @@index([jugadorId])
+  @@index([grupoId])
+  @@index([equipoTorneoId, fecha])
+  @@index([cursoVeranoId, fecha])
+  @@index([inscripcionCursoVeranoId, fecha])
+  @@index([clienteRentaCanchaId, fecha])
+}
+
+// ==========================================
+// MÓDULO 7: CATÁLOGO DE CLAVES DE INGRESO
+// ==========================================
+
+enum AmbitoClaveIngreso {
+  ACADEMIA
+  TORNEO
+  AMBOS
+}
+
+/// Agrupa conceptos de ingreso. Es global: la misma clasificación aplica en todas las sedes.
+model ClasificacionConcepto {
+  id        String         @id @default(uuid())
+  nombre    String         @unique
+  orden     Int            @default(0)
+  activo    Boolean        @default(true)
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+  claves    ClaveIngreso[]
+}
+
+model ClaveIngreso {
+  id          String             @id @default(uuid())
+  /// Único por sede (o en catálogo base). Ver índices parciales en migraciones.
+  clave       String             @db.VarChar(10)
+  categoria   String
+  descripcion String
+  /** Dónde aparece al cobrar: academia, torneo o ambos. */
+  ambito      AmbitoClaveIngreso @default(AMBOS)
+  /// Null = catálogo base, visible en todas las sedes. Si tiene sede, solo aparece ahí.
+  sedeId      String?
+  sede        Sede?              @relation(fields: [sedeId], references: [id], onDelete: SetNull)
+  clasificacionId String?
+  clasificacion   ClasificacionConcepto? @relation(fields: [clasificacionId], references: [id], onDelete: SetNull)
+  activo      Boolean            @default(true)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+
+  montosPredefinidos MontoClaveIngreso[]
+  descuentosTorneo   MontoDescuentoTorneo[]
+
+  @@index([clave])
+  @@index([activo])
+  @@index([ambito])
+  @@index([sedeId])
+  @@index([clasificacionId])
+}
+
+model MontoDescuentoTorneo {
+  id             String        @id @default(uuid())
+  sedeId         String
+  sede           Sede          @relation(fields: [sedeId], references: [id])
+  claveIngresoId String
+  claveIngreso   ClaveIngreso  @relation(fields: [claveIngresoId], references: [id])
+  modoDescuento  ModoDescuento @default(MONTO)
+  monto          Decimal       @db.Decimal(10, 2)
+  configuradoPor String
+  usuario        Usuario       @relation("ConfiguradorMontoDescuentoTorneo", fields: [configuradoPor], references: [id])
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@unique([sedeId, claveIngresoId])
+  @@index([sedeId])
+}
+
+model MontoClaveIngreso {
+  id             String       @id @default(uuid())
+  sedeId         String
+  sede           Sede         @relation(fields: [sedeId], references: [id])
+  claveIngresoId String
+  claveIngreso   ClaveIngreso @relation(fields: [claveIngresoId], references: [id])
+  monto          Decimal      @db.Decimal(10, 2)
+  configuradoPor String
+  usuario        Usuario      @relation("ConfiguradorMontoClave", fields: [configuradoPor], references: [id])
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@unique([sedeId, claveIngresoId])
+  @@index([sedeId])
+}
+
+// Nómina individual por coach (entrenador) y sede.
+// Rubros: sueldo + sueldoExtra + viaticos = monto (total).
+model MontoNominaCoach {
+  id             String   @id @default(uuid())
+  sedeId         String
+  sede           Sede     @relation(fields: [sedeId], references: [id])
+  entrenadorId   String
+  entrenador     Usuario  @relation("NominaCoachEntrenador", fields: [entrenadorId], references: [id])
+  /** Total = sueldo + sueldoExtra + viaticos (compat. egresos). */
+  monto          Decimal  @db.Decimal(10, 2)
+  sueldo         Decimal  @default(0) @db.Decimal(10, 2)
+  sueldoExtra    Decimal  @default(0) @db.Decimal(10, 2)
+  viaticos       Decimal  @default(0) @db.Decimal(10, 2)
+  notas          String?
+  configuradoPor String
+  configurador   Usuario  @relation("ConfiguradorMontoNominaCoach", fields: [configuradoPor], references: [id])
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([sedeId, entrenadorId])
+  @@index([sedeId])
+  @@index([entrenadorId])
+}
+
+/// Personal administrativo en catálogo de nómina por sede (sueldo predefinido).
+/// Unique por usuario en la sede; si no hay usuario, unique por nombre normalizado.
+model MontoNominaAdmin {
+  id             String   @id @default(uuid())
+  sedeId         String
+  sede           Sede     @relation(fields: [sedeId], references: [id])
+  usuarioId      String?
+  usuario        Usuario? @relation("NominaAdminUsuario", fields: [usuarioId], references: [id])
+  nombre         String
+  /// Nombre en minúsculas sin acentos para evitar duplicados por sede.
+  nombreClave    String
+  monto          Decimal  @db.Decimal(10, 2)
+  notas          String?
+  configuradoPor String
+  configurador   Usuario  @relation("ConfiguradorMontoNominaAdmin", fields: [configuradoPor], references: [id])
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([sedeId, usuarioId])
+  @@unique([sedeId, nombreClave])
+  @@index([sedeId])
+  @@index([usuarioId])
+}
+
+// ==========================================
+// MÓDULO 7B: CATÁLOGO DE TIPOS DE DESCUENTO
+// ==========================================
+
+model TipoDescuento {
+  id          String   @id @default(uuid())
+  /// Único por sede (o catálogo base). Índices parciales en migraciones.
+  codigo      String   @db.VarChar(10)
+  descripcion String
+  /// Null = catálogo base. Si tiene sede, el tipo solo existe en esa sede.
+  sedeId      String?
+  sede        Sede?    @relation(fields: [sedeId], references: [id], onDelete: SetNull)
+  activo      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  montosPredefinidos MontoDescuento[]
+  montosCursoVerano  MontoDescuentoCursoVerano[]
+  pagosCursoVerano   PagoCursoVerano[]
+  gruposCobro        GrupoCobro[]
+
+  @@index([codigo])
+  @@index([activo])
+  @@index([sedeId])
+}
+
+enum ModoDescuento {
+  MONTO
+  PORCENTAJE
+}
+
+model MontoDescuento {
+  id              String        @id @default(uuid())
+  sedeId          String
+  sede            Sede          @relation(fields: [sedeId], references: [id])
+  tipoDescuentoId String
+  tipoDescuento   TipoDescuento @relation(fields: [tipoDescuentoId], references: [id])
+  modoDescuento   ModoDescuento @default(MONTO)
+  monto           Decimal       @db.Decimal(10, 2)
+  configuradoPor  String
+  usuario         Usuario       @relation("ConfiguradorMontoDescuento", fields: [configuradoPor], references: [id])
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@unique([sedeId, tipoDescuentoId])
+  @@index([sedeId])
+}
+
+// ==========================================
+// MÓDULO 8: CATÁLOGO DE CLAVES DE EGRESO
+// ==========================================
+
+model ClaveEgreso {
+  id          String   @id @default(uuid())
+  clave       String   @unique @db.VarChar(10)
+  categoria   String
+  descripcion String
+  activo      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([activo])
+}
+
+// ==========================================
+// MÓDULO 8B: CATÁLOGO DE TIPOS DE TORNEO
+// ==========================================
+
+enum CategoriaTipoTorneo {
+  TORNEO
+  SANCION
+  PERMISO
+  REGISTRO
+}
+
+model TipoTorneo {
+  id          String              @id @default(uuid())
+  /// Único por sede (o catálogo base). Índices parciales en migraciones.
+  codigo      String              @db.VarChar(10)
+  descripcion String
+  categoria   CategoriaTipoTorneo @default(TORNEO)
+  tipoPago    TipoPagoTorneo?
+  /// Null = catálogo base. Si tiene sede, el tipo solo existe en esa sede.
+  sedeId      String?
+  sede        Sede?               @relation(fields: [sedeId], references: [id], onDelete: SetNull)
+  activo      Boolean             @default(true)
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  montosPredefinidos MontoTipoTorneo[]
+
+  @@index([codigo])
+  @@index([activo])
+  @@index([categoria])
+  @@index([sedeId])
+}
+
+model MontoTipoTorneo {
+  id             String     @id @default(uuid())
+  sedeId         String
+  sede           Sede       @relation(fields: [sedeId], references: [id])
+  tipoTorneoId   String
+  tipoTorneo     TipoTorneo @relation(fields: [tipoTorneoId], references: [id])
+  monto          Decimal    @db.Decimal(10, 2)
+  configuradoPor String
+  usuario        Usuario    @relation("ConfiguradorMontoTipoTorneo", fields: [configuradoPor], references: [id])
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  @@unique([sedeId, tipoTorneoId])
+  @@index([sedeId])
+}
+
+// ==========================================
+// MÓDULO 9: TORNEOS (JUGADORES MAYORES)
+// ==========================================
+
+enum TipoPagoTorneo {
+  SEMANAL
+  TORNEO_COMPLETO
+}
+
+enum TipoCompeticion {
+  LIGA
+  COPA
+  TORNEO
+}
+
+model Torneo {
+  id               String           @id @default(uuid())
+  nombre           String
+  descripcion      String?
+  tipoPago         TipoPagoTorneo
+  tipoCompeticion  TipoCompeticion  @default(TORNEO)
+  montoInscripcion Decimal          @db.Decimal(10, 2)
+  montoPartido     Decimal?         @db.Decimal(10, 2)
+  fechaInicio      DateTime?
+  fechaFin         DateTime?
+  activo           Boolean          @default(true)
+  sedeId           String?
+  sede             Sede?            @relation(fields: [sedeId], references: [id])
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  equipos          EquipoTorneo[]
+  logros           LogroCompeticion[]
+  partidosProgramados PartidoProgramado[]
+
+  @@index([activo])
+  @@index([nombre])
+}
+
+model EquipoTorneo {
+  id                    String   @id @default(uuid())
+  torneoId              String
+  torneo                Torneo   @relation(fields: [torneoId], references: [id])
+  nombre                String
+  representanteNombre String
+  representanteTelefono String?
+  representanteEmail    String?
+  montoTotalPactado     Decimal? @db.Decimal(10, 2)
+  campeon               Boolean  @default(false)
+  posicionFinal         Int?
+  activo                Boolean  @default(true)
+  fechaActivacion       DateTime?
+  fechaDesactivacion    DateTime?
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  jugadores             JugadorMayorEquipo[]
+  alumnos               AlumnoEquipo[]
+  partidos              PartidoTorneoEquipo[]
+  partidosLocal         PartidoProgramado[]  @relation("PartidoLocal")
+  partidosVisitante     PartidoProgramado[]  @relation("PartidoVisitante")
+  pagos                 PagoTorneoEquipo[]
+  otrosIngresos         MovimientoFinanciero[]
+  logros                LogroCompeticion[]
+  gruposCobro           GrupoCobro[]
+
+  @@index([torneoId])
+  @@index([nombre])
+  @@index([representanteNombre])
+  @@index([activo])
+}
+
+model JugadorMayor {
+  id        String   @id @default(uuid())
+  nombre    String
+  apellido  String
+  telefono  String?
+  email     String?
+  activo    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  equipos   JugadorMayorEquipo[]
+
+  @@index([nombre, apellido])
+}
+
+model JugadorMayorEquipo {
+  id             String       @id @default(uuid())
+  jugadorMayorId String
+  jugadorMayor   JugadorMayor @relation(fields: [jugadorMayorId], references: [id], onDelete: Cascade)
+  equipoTorneoId String
+  equipoTorneo   EquipoTorneo @relation(fields: [equipoTorneoId], references: [id], onDelete: Cascade)
+  numeroCamiseta Int?
+  activo         Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+
+  @@unique([jugadorMayorId, equipoTorneoId])
+  @@index([equipoTorneoId])
+}
+
+model AlumnoEquipo {
+  id             String       @id @default(uuid())
+  alumnoId       String
+  alumno         Alumno       @relation(fields: [alumnoId], references: [id], onDelete: Cascade)
+  equipoTorneoId String
+  equipoTorneo   EquipoTorneo @relation(fields: [equipoTorneoId], references: [id], onDelete: Cascade)
+  numeroCamiseta Int?
+  activo         Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+
+  @@unique([alumnoId, equipoTorneoId])
+  @@index([equipoTorneoId])
+  @@index([alumnoId])
+}
+
+model PartidoTorneoEquipo {
+  id             String       @id @default(uuid())
+  equipoTorneoId String
+  equipoTorneo   EquipoTorneo @relation(fields: [equipoTorneoId], references: [id], onDelete: Cascade)
+  fecha          DateTime
+  rival          String?
+  monto          Decimal      @db.Decimal(10, 2)
+  jugado         Boolean      @default(true)
+  createdAt      DateTime     @default(now())
+
+  @@index([equipoTorneoId, fecha])
+}
+
+/**
+ * Enfrentamiento programado (torneo SEMANAL): genera adeudo a ambos equipos.
+ * Al cancelar/eliminar se cancelan las deudas (GrupoCobro) asociadas si no están pagadas.
+ */
+enum EstadoPartidoProgramado {
+  PROGRAMADO
+  JUGADO
+  CANCELADO
+}
+
+model PartidoProgramado {
+  id                    String                   @id @default(uuid())
+  torneoId              String
+  torneo                Torneo                   @relation(fields: [torneoId], references: [id], onDelete: Cascade)
+  equipoLocalId         String
+  equipoLocal           EquipoTorneo             @relation("PartidoLocal", fields: [equipoLocalId], references: [id], onDelete: Cascade)
+  equipoVisitanteId     String
+  equipoVisitante       EquipoTorneo             @relation("PartidoVisitante", fields: [equipoVisitanteId], references: [id], onDelete: Cascade)
+  fechaHora             DateTime
+  estado                EstadoPartidoProgramado  @default(PROGRAMADO)
+  montoCuota            Decimal                  @db.Decimal(10, 2)
+  grupoCobroLocalId     String?                  @unique
+  grupoCobroVisitanteId String?                  @unique
+  registradoPor         String
+  createdAt             DateTime                 @default(now())
+  updatedAt             DateTime                 @updatedAt
+
+  @@index([torneoId, fechaHora])
+  @@index([equipoLocalId, fechaHora])
+  @@index([equipoVisitanteId, fechaHora])
+  @@index([estado])
+}
+
+model PagoTorneoEquipo {
+  id              String       @id @default(uuid())
+  equipoTorneoId  String
+  equipoTorneo    EquipoTorneo @relation(fields: [equipoTorneoId], references: [id], onDelete: Cascade)
+  monto           Decimal      @db.Decimal(10, 2)
+  montoDescuento  Decimal      @default(0.00) @db.Decimal(10, 2)
+  motivoDescuento String?
+  fecha           DateTime
+  metodoPago      MetodoPago   @default(EFECTIVO)
+  concepto        String?
+  registradoPor   String
+  usuario         Usuario      @relation("CreadorPagoTorneo", fields: [registradoPor], references: [id])
+  createdAt       DateTime     @default(now())
+
+  // Movimiento financiero (INGRESO) que refleja este pago en caja/ventas.
+  movimientoId    String?               @unique
+  movimiento      MovimientoFinanciero? @relation(fields: [movimientoId], references: [id])
+  grupoCobroId    String?
+  grupoCobro      GrupoCobro?           @relation(fields: [grupoCobroId], references: [id])
+  numeroAbono     Int?
+
+  @@index([equipoTorneoId, fecha])
+  @@index([grupoCobroId])
+}
+
+// ==========================================
+// MÓDULO: RENTA DE CANCHAS
+// ==========================================
+
+model ClienteRentaCancha {
+  id           String   @id @default(uuid())
+  sedeId       String
+  sede         Sede     @relation(fields: [sedeId], references: [id])
+  nombre       String   @db.VarChar(160)
+  telefono     String?  @db.VarChar(40)
+  email        String?
+  notas        String?
+  activo       Boolean  @default(true)
+  saldoAFavor  Decimal  @default(0.00) @db.Decimal(10, 2)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  gruposCobro  GrupoCobro[]
+  pagos        PagoRentaCancha[]
+  movimientos  MovimientoFinanciero[]
+  notasPago    NotaPago[]
+
+  @@index([sedeId, activo])
+  @@index([sedeId, nombre])
+}
+
+model PagoRentaCancha {
+  id               String       @id @default(uuid())
+  clienteId        String
+  cliente          ClienteRentaCancha @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+  sedeId           String
+  sede             Sede         @relation(fields: [sedeId], references: [id])
+  monto            Decimal      @db.Decimal(10, 2)
+  montoDescuento   Decimal      @default(0.00) @db.Decimal(10, 2)
+  montoExcedente   Decimal      @default(0.00) @db.Decimal(10, 2)
+  montoDesdeSaldo  Decimal      @default(0.00) @db.Decimal(10, 2)
+  concepto         String
+  metodoPago       MetodoPago   @default(EFECTIVO)
+  fecha            DateTime
+  recibo           String?
+  movimientoId     String?      @unique
+  movimiento       MovimientoFinanciero? @relation(fields: [movimientoId], references: [id])
+  grupoCobroId     String?
+  grupoCobro       GrupoCobro?  @relation(fields: [grupoCobroId], references: [id])
+  numeroAbono      Int?
+  registradoPor    String
+  usuario          Usuario      @relation("CreadorPagoRentaCancha", fields: [registradoPor], references: [id])
+  createdAt        DateTime     @default(now())
+  notaPago         NotaPago?
+
+  @@index([clienteId, fecha])
+  @@index([sedeId, fecha])
+  @@index([grupoCobroId])
+}
+
+// ==========================================
+// MÓDULO: INPUTS (parámetros configurables)
+// ==========================================
+
+// Indica si el valor representa una cantidad (conteo) o un monto monetario.
+enum TipoValor {
+  CANTIDAD
+  MONETARIO
+}
+
+// Catálogo editable de inputs (descripción + valor) usado para proyecciones
+// y cálculos. Trae valores predefinidos y permite agregar inputs adicionales.
+model Input {
+  id          String    @id @default(uuid())
+  sedeId      String
+  sede        Sede      @relation(fields: [sedeId], references: [id], onDelete: Cascade)
+  codigo      String? // Clave estable para los inputs predefinidos (null en los creados manualmente)
+  descripcion String
+  valor       Decimal   @default(0.00) @db.Decimal(14, 2)
+  tipoValor   TipoValor @default(MONETARIO)
+  activo      Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([sedeId, codigo])
+  @@index([sedeId, activo])
+}
+
+// Catálogo editable de outputs (descripción + valor) por sede.
+model Output {
+  id          String    @id @default(uuid())
+  sedeId      String
+  sede        Sede      @relation(fields: [sedeId], references: [id], onDelete: Cascade)
+  descripcion String
+  valor       Decimal   @default(0.00) @db.Decimal(14, 2)
+  tipoValor   TipoValor @default(MONETARIO)
+  activo      Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([sedeId, activo])
+}
+
+// ==========================================
+// MÓDULO: CURSOS / CLASES DE VERANO
+// ==========================================
+// Funciona igual que academia: inscritos, ingresos y gastos. Los ingresos y
+// gastos se registran como MovimientoFinanciero (por sede + clave), por lo que
+// se reflejan automáticamente en los reportes de caja y ventas.
+model CursoVerano {
+  id                String    @id @default(uuid())
+  nombre            String
+  /// Una sola fila de curso de verano por sede (tarifas espejo de Sede.*Cv).
+  sedeId            String    @unique
+  sede              Sede      @relation(fields: [sedeId], references: [id])
+  precioInscripcion Decimal   @default(0.00) @db.Decimal(10, 2)
+  precioSemanal     Decimal   @default(0.00) @db.Decimal(10, 2) // Cuota por semana
+  precioDiario      Decimal   @default(0.00) @db.Decimal(10, 2) // Cuota por día (mayor que la proporcional semanal)
+  fechaInicio       DateTime?
+  fechaFin          DateTime?
+  activo            Boolean   @default(true)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  inscripciones InscripcionCursoVerano[]
+  movimientos   MovimientoFinanciero[]
+  pagos         PagoCursoVerano[]
+  inputs        InputCursoVerano[]
+  outputs       OutputCursoVerano[]
+  descuentos    MontoDescuentoCursoVerano[]
+  notasPago     NotaPago[]
+  notasPagoUnificadas NotaPagoUnificada[]
+  gruposCobro         GrupoCobro[]
+
+  @@index([sedeId, activo])
+}
+
+enum ModalidadAsistenciaVerano {
+  SEMANAL
+  DIARIO
+}
+
+// Inscrito a un curso de verano. Puede provenir de un alumno de academia
+// (alumnoId) o ser un participante externo (datos directos).
+// Los campos de identidad/contacto reflejan el mismo perfil que Alumno.
+model InscripcionCursoVerano {
+  id                  String                    @id @default(uuid())
+  cursoVeranoId       String
+  cursoVerano         CursoVerano               @relation(fields: [cursoVeranoId], references: [id], onDelete: Cascade)
+  alumnoId            String?
+  alumno              Alumno?                   @relation(fields: [alumnoId], references: [id])
+
+  /// No. de lista (opcional; al pasar a academia debe ser único en Alumno).
+  numero              Int?
+  /// Número de cliente (mismo concepto que Alumno; se reutiliza al alta academia).
+  numeroCliente       String                    @unique
+  nombre              String
+  apellido            String
+  fechaNac            DateTime?
+  tipoMiembro         TipoMiembro?
+  padreTutor          String?
+  padreTutorEmail     String?
+  padreTutor2         String?
+  padreTutor2Telefono String?
+  padreTutor2Email    String?
+  /// Teléfono del padre o tutor 1.
+  telefono            String?
+  clasificacionEP     String?
+  fotoUrl             String?
+  esPrueba            Boolean                   @default(false)
+  modalidadAsistencia ModalidadAsistenciaVerano @default(SEMANAL)
+  estatusPago         EstatusMatricula          @default(AL_CORRIENTE)
+  estatusInscripcion  EstatusInscripcion        @default(INSCRITO)
+  kitBienvenidaEntregado Boolean                @default(false)
+  activo              Boolean                   @default(true)
+  fechaActivacion     DateTime?
+  fechaDesactivacion  DateTime?
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
+
+  pagos               PagoCursoVerano[]
+  movimientos         MovimientoFinanciero[]
+  notasPago           NotaPago[]
+  notasPagoUnificadas NotaPagoUnificada[]
+  gruposCobro         GrupoCobro[]
+
+  @@unique([cursoVeranoId, alumnoId])
+  @@index([cursoVeranoId, activo])
+  @@index([cursoVeranoId, modalidadAsistencia])
+  @@index([cursoVeranoId, kitBienvenidaEntregado])
+  @@index([numeroCliente])
+}
+
+enum ConceptoPagoCursoVerano {
+  INSCRIPCION
+  SEMANAL
+  DIARIO
+  OTRO
+}
+
+model PagoCursoVerano {
+  id              String                  @id @default(uuid())
+  inscripcionId   String
+  inscripcion     InscripcionCursoVerano  @relation(fields: [inscripcionId], references: [id], onDelete: Cascade)
+  cursoVeranoId   String
+  cursoVerano     CursoVerano             @relation(fields: [cursoVeranoId], references: [id])
+  concepto        ConceptoPagoCursoVerano
+  monto           Decimal                 @db.Decimal(10, 2)
+  montoDescuento  Decimal                 @default(0.00) @db.Decimal(10, 2)
+  motivoDescuento String?
+  tipoDescuentoId String?
+  tipoDescuento   TipoDescuento?          @relation(fields: [tipoDescuentoId], references: [id])
+  semana          String?                 @db.VarChar(8) // ISO: YYYY-Www
+  cantidad        Int                     @default(1) // semanas o días cubiertos
+  fechaInicio     DateTime?               @db.Date // primer día cubierto (modalidad DIARIO)
+  metodoPago      MetodoPago              @default(EFECTIVO)
+  conciliado      Boolean                 @default(false)
+  registradoPor   String
+  usuario         Usuario                 @relation("CreadorPagoCursoVerano", fields: [registradoPor], references: [id])
+  fechaPago       DateTime                @default(now())
+  movimientoId    String?                 @unique
+  movimiento      MovimientoFinanciero?   @relation(fields: [movimientoId], references: [id])
+  grupoCobroId    String?
+  grupoCobro      GrupoCobro?             @relation(fields: [grupoCobroId], references: [id])
+  numeroAbono     Int?
+  notaPago        NotaPago?
+  createdAt       DateTime                @default(now())
+
+  @@index([cursoVeranoId, fechaPago])
+  @@index([inscripcionId])
+  @@index([semana])
+  @@index([grupoCobroId])
+}
+
+model InputCursoVerano {
+  id            String      @id @default(uuid())
+  cursoVeranoId String
+  cursoVerano   CursoVerano @relation(fields: [cursoVeranoId], references: [id], onDelete: Cascade)
+  codigo        String?     @db.VarChar(40)
+  descripcion   String
+  valor         Decimal     @default(0.00) @db.Decimal(14, 2)
+  tipoValor     TipoValor   @default(MONETARIO)
+  activo        Boolean     @default(true)
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  @@unique([cursoVeranoId, codigo])
+  @@index([cursoVeranoId, activo])
+}
+
+model OutputCursoVerano {
+  id            String      @id @default(uuid())
+  cursoVeranoId String
+  cursoVerano   CursoVerano @relation(fields: [cursoVeranoId], references: [id], onDelete: Cascade)
+  descripcion   String
+  valor         Decimal     @default(0.00) @db.Decimal(14, 2)
+  tipoValor     TipoValor   @default(MONETARIO)
+  activo        Boolean     @default(true)
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  @@index([cursoVeranoId, activo])
+}
+
+model MontoDescuentoCursoVerano {
+  id              String        @id @default(uuid())
+  cursoVeranoId   String
+  cursoVerano     CursoVerano   @relation(fields: [cursoVeranoId], references: [id], onDelete: Cascade)
+  tipoDescuentoId String
+  tipoDescuento   TipoDescuento @relation(fields: [tipoDescuentoId], references: [id])
+  modoDescuento   ModoDescuento @default(MONTO)
+  monto           Decimal       @db.Decimal(10, 2)
+  configuradoPor  String
+  usuario         Usuario       @relation("ConfiguradorMontoDescuentoCursoVerano", fields: [configuradoPor], references: [id])
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@unique([cursoVeranoId, tipoDescuentoId])
+  @@index([cursoVeranoId])
+}
+
+// ==========================================
+// MÓDULO: TEMPORADAS Y DESEMPEÑO DE COACHES
+// ==========================================
+
+enum MomentoSnapshotTemporada {
+  INICIO
+  CIERRE
+}
+
+// Temporada global (todas las sedes comparten el mismo ciclo).
+model Temporada {
+  id          String   @id @default(uuid())
+  nombre      String   @unique
+  fechaInicio DateTime
+  fechaFin    DateTime
+  activa      Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  asignaciones AsignacionEntrenador[]
+  logros       LogroCompeticion[]
+  snapshots    AlumnoTemporadaSnapshot[]
+
+  @@index([activa])
+}
+
+// Un coach puede dirigir varios grupos en la misma temporada; cada grupo tiene un solo coach.
+model AsignacionEntrenador {
+  id           String    @id @default(uuid())
+  temporadaId  String
+  temporada    Temporada @relation(fields: [temporadaId], references: [id], onDelete: Cascade)
+  entrenadorId String
+  entrenador   Usuario   @relation("AsignacionesEntrenador", fields: [entrenadorId], references: [id])
+  grupoId      String
+  grupo        Grupo     @relation(fields: [grupoId], references: [id])
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([temporadaId, grupoId])
+  @@index([temporadaId, entrenadorId])
+}
+
+// Snapshot de alumnos al inicio o cierre de temporada (para retención precisa).
+model AlumnoTemporadaSnapshot {
+  id                 String                   @id @default(uuid())
+  temporadaId        String
+  temporada          Temporada                @relation(fields: [temporadaId], references: [id], onDelete: Cascade)
+  alumnoId           String
+  alumno             Alumno                   @relation(fields: [alumnoId], references: [id], onDelete: Cascade)
+  grupoId            String
+  grupo              Grupo                    @relation(fields: [grupoId], references: [id])
+  momento            MomentoSnapshotTemporada
+  estatusInscripcion EstatusInscripcion
+  createdAt          DateTime                 @default(now())
+
+  @@unique([temporadaId, alumnoId, momento])
+  @@index([temporadaId, momento, grupoId])
+}
+
+// Logros deportivos (títulos, podios) por coach y temporada.
+model LogroCompeticion {
+  id              String          @id @default(uuid())
+  temporadaId     String
+  temporada       Temporada       @relation(fields: [temporadaId], references: [id], onDelete: Cascade)
+  entrenadorId    String
+  entrenador      Usuario         @relation("LogrosEntrenador", fields: [entrenadorId], references: [id])
+  grupoId         String?
+  grupo           Grupo?          @relation(fields: [grupoId], references: [id])
+  torneoId        String?
+  torneo          Torneo?         @relation(fields: [torneoId], references: [id])
+  equipoTorneoId  String?
+  equipoTorneo    EquipoTorneo?   @relation(fields: [equipoTorneoId], references: [id])
+  tipoCompeticion TipoCompeticion
+  nombre          String
+  posicion        Int             @default(1)
+  fecha           DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  @@index([temporadaId, entrenadorId])
+  @@index([equipoTorneoId])
+}
+
+// ==========================================
+// MÓDULO: AUTORIZACIÓN ADMIN Y CANCELACIÓN DE PAGOS
+// ==========================================
+
+enum PropositoClaveAutorizacion {
+  CANCELACION_PAGO
+  /** Aprueba descuento en cobro (inscripción tardía academia / alta tardía torneo). */
+  DESCUENTO_COBRO
+}
+
+enum TipoPagoCancelable {
+  ACADEMIA
+  CURSO_VERANO
+  TORNEO
+  EGRESO
+  RENTA_CANCHA
+}
+
+enum EstadoSolicitudCancelacion {
+  PENDIENTE
+  APROBADA
+  RECHAZADA
+}
+
+enum TipoNotificacionInApp {
+  CANCELACION_PENDIENTE
+  CANCELACION_RESUELTA
+  DESCUENTO_PENDIENTE
+}
+
+model SolicitudCancelacion {
+  id               String                     @id @default(uuid())
+  estado           EstadoSolicitudCancelacion @default(PENDIENTE)
+  tipo             TipoPagoCancelable
+  pagoId           String
+  pagoIds          Json?
+  equipoId         String?
+  monto            Decimal                    @db.Decimal(10, 2)
+  montoDescuento   Decimal                    @default(0) @db.Decimal(10, 2)
+  concepto         String
+  fechaPago        DateTime?
+  motivo           String?
+  sedeId           String?
+  sede             Sede?                      @relation(fields: [sedeId], references: [id])
+  origenModulo     OrigenNotaPago?
+  solicitadoPor    String
+  solicitante      Usuario                    @relation("SolicitanteCancelacion", fields: [solicitadoPor], references: [id])
+  resueltoPor      String?
+  resolver         Usuario?                   @relation("ResolutorCancelacion", fields: [resueltoPor], references: [id])
+  resueltoAt       DateTime?
+  motivoResolucion String?
+  createdAt        DateTime                   @default(now())
+  /** Una solicitud puede cancelar varios pagos (cobro múltiple). */
+  pagosCancelacion PagoCancelacion[]
+
+  @@index([estado, sedeId])
+  @@index([tipo, pagoId])
+  @@index([solicitadoPor])
+  @@index([createdAt])
+}
+
+model NotificacionInApp {
+  id             String                @id @default(uuid())
+  usuarioId      String
+  usuario        Usuario               @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  tipo           TipoNotificacionInApp
+  titulo         String
+  mensaje        String
+  referenciaTipo String?
+  referenciaId   String?
+  sedeId         String?
+  leida          Boolean               @default(false)
+  createdAt      DateTime              @default(now())
+
+  @@index([usuarioId, leida, createdAt])
+}
+
+model ClaveAutorizacionAdmin {
+  id        String                     @id @default(uuid())
+  claveHash String
+  proposito PropositoClaveAutorizacion @default(CANCELACION_PAGO)
+  creadoPor String
+  creador   Usuario                    @relation("ClavesAutorizacionCreadas", fields: [creadoPor], references: [id])
+  usadoPor  String?
+  usuarioUso Usuario?                  @relation("ClavesAutorizacionUsadas", fields: [usadoPor], references: [id])
+  usadoAt   DateTime?
+  expiraAt  DateTime
+  revocada  Boolean                    @default(false)
+  createdAt DateTime                   @default(now())
+
+  cancelaciones PagoCancelacion[]
+
+  @@index([creadoPor])
+  @@index([expiraAt])
+  @@index([proposito, revocada, usadoAt])
+}
+
+model PagoCancelacion {
+  id                     String                  @id @default(uuid())
+  tipo                   TipoPagoCancelable
+  pagoId                 String
+  movimientoId           String?
+  notaPagoId             String?
+  monto                  Decimal                 @db.Decimal(10, 2)
+  montoDescuento         Decimal                 @default(0.00) @db.Decimal(10, 2)
+  motivo                 String?
+  /** Folio de la nota cancelada (se conserva para corte / historial). */
+  folio                  String?                 @db.VarChar(24)
+  metodoPago             MetodoPago?
+  fechaMovimiento        DateTime?
+  conceptoSnapshot       String?
+  personaSnapshot        String?
+  /** INGRESO | EGRESO — sentido original del movimiento cancelado. */
+  sentidoCancelacion     String?                 @db.VarChar(16)
+  /** Misma UUID para todos los conceptos de un cobro/egreso cancelado juntos. */
+  loteId                 String?
+  claveAutorizacionId    String?
+  claveAutorizacion      ClaveAutorizacionAdmin? @relation(fields: [claveAutorizacionId], references: [id])
+  solicitudCancelacionId String?
+  solicitudCancelacion   SolicitudCancelacion?   @relation(fields: [solicitudCancelacionId], references: [id])
+  canceladoPor           String
+  cancelador             Usuario                 @relation("CanceladorPago", fields: [canceladoPor], references: [id])
+  autorizadoPor          String
+  autorizador            Usuario                 @relation("AutorizadorCancelacionPago", fields: [autorizadoPor], references: [id])
+  /** Módulo del egreso cancelado (ACADEMIA / TORNEO / CURSO_VERANO). */
+  origenModulo           OrigenNotaPago?
+  sedeId                 String?
+  createdAt              DateTime                @default(now())
+
+  @@index([tipo, pagoId])
+  @@index([tipo, origenModulo])
+  @@index([sedeId])
+  @@index([canceladoPor])
+  @@index([claveAutorizacionId])
+  @@index([solicitudCancelacionId])
+  @@index([loteId])
+  @@index([fechaMovimiento])
+  @@index([folio])
+}
+
+enum EntidadCatalogo {
+  SEDE
+  GRUPO
+  ALUMNO
+  TORNEO
+  EQUIPO_TORNEO
+  CURSO_VERANO
+  INSCRIPCION_CURSO_VERANO
+  CLAVE_INGRESO
+  CLAVE_EGRESO
+  DESCUENTO
+  DESCUENTO_TORNEO
+  HORARIO_ENTRENAMIENTO
+  TIPO_TORNEO
+}
+
+enum AccionCatalogo {
+  BAJA
+  ELIMINACION
+  /// Reactivación / alta de estado activo (historial de jugadores, etc.).
+  ACTIVACION
+}
+
+/// Adeudo congelado al dar de baja a un alumno. Sigue exigible al reactivarlo.
+model HistorialDeudaBaja {
+  id            String    @id @default(uuid())
+  alumnoId      String
+  alumno        Alumno    @relation(fields: [alumnoId], references: [id], onDelete: Cascade)
+  sedeId        String
+  sede          Sede      @relation(fields: [sedeId], references: [id])
+  motivo        String
+  totalAdeudo   Decimal   @db.Decimal(10, 2)
+  /// Meses con adeudo al momento de la baja.
+  meses         Json
+  creadoPor     String
+  usuario       Usuario   @relation("CreadorHistorialDeudaBaja", fields: [creadoPor], references: [id])
+  createdAt     DateTime  @default(now())
+  /// Se llena al reactivar. El registro se conserva para consulta.
+  reactivadoEn  DateTime?
+
+  @@index([alumnoId, createdAt])
+  @@index([sedeId, createdAt])
+}
+
+/// Quién inactivó, activó o eliminó un registro de catálogo (sedes, grupos, jugadores, etc.).
+model RegistroBajaCatalogo {
+  id           String          @id @default(uuid())
+  entidad      EntidadCatalogo
+  entidadId    String
+  accion       AccionCatalogo
+  nombre       String
+  /// Motivo / comentario al desactivar (u opcional al activar).
+  comentarios  String?
+  /// Sede o grupo al que pertenece una baja de horario, para listarla aunque el horario ya no exista.
+  referenciaId String?
+  realizadoPor String
+  usuario      Usuario         @relation("BajasCatalogoRealizadas", fields: [realizadoPor], references: [id])
+  createdAt    DateTime        @default(now())
+
+  @@index([entidad, entidadId, createdAt])
+  @@index([entidad, referenciaId, createdAt])
+}
+
+// ==========================================
+// PRECARGA DE PAGOS (p. ej. Club Naval)
+// Borradores que no afectan caja/adeudos hasta confirmarse.
+// ==========================================
+
+enum EstadoPagoPrecarga {
+  PENDIENTE
+  CONFIRMADO
+  CANCELADO
+}
+
+model PagoPrecarga {
+  id              String             @id @default(uuid())
+  sedeId          String
+  sede            Sede               @relation(fields: [sedeId], references: [id])
+  alumnoId        String
+  alumno          Alumno             @relation(fields: [alumnoId], references: [id])
+  grupoId         String?
+  monto           Decimal            @db.Decimal(10, 2)
+  metodoPago      MetodoPago         @default(EFECTIVO)
+  concepto        String
+  fechaPago       DateTime
+  mesAplicado     String?            @db.VarChar(7)
+  montoDescuento  Decimal            @default(0.00) @db.Decimal(10, 2)
+  motivoDescuento String?
+  grupoCobroId    String?
+  notas           String?
+  responsable     String?
+  estado          EstadoPagoPrecarga @default(PENDIENTE)
+
+  registradoPor String
+  creador       Usuario   @relation("CreadorPagoPrecarga", fields: [registradoPor], references: [id])
+  confirmadoPor String?
+  confirmador   Usuario?  @relation("ConfirmadorPagoPrecarga", fields: [confirmadoPor], references: [id])
+  confirmadoEn  DateTime?
+  canceladoEn   DateTime?
+
+  movimientoId String? @unique
+  pagoId       String? @unique
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([sedeId, estado, createdAt])
+  @@index([alumnoId, estado])
+}

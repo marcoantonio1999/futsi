@@ -1,0 +1,68 @@
+{
+  "name": "filial-posgresql-backend",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "dist/server.js",
+  "scripts": {
+    "dev": "tsc-watch --onSuccess \"node dist/server.js\"",
+    "build": "prisma generate && tsc",
+    "start": "NODE_ENV=production node dist/server.js",
+    "prisma:generate": "npx prisma generate",
+    "prisma:deploy": "npx prisma migrate deploy",
+    "prisma:studio": "npx prisma studio",
+    "prisma:migrate": "npx prisma migrate dev",
+    "db:seed": "node prisma/seed.mjs",
+    "db:seed:fotos": "node prisma/seed-fotos-only.mjs",
+    "db:resync-estatus": "npm run build && node dist/scripts/resync-estatus-pago.js",
+    "db:reparar-duplicados": "npm run build && node dist/scripts/reparar-duplicados-adeudos.js",
+    "db:backfill-liga-local": "npm run build && node dist/scripts/backfill-deuda-liga-local.js",
+    "db:reset-pagos": "npm run build && node dist/scripts/reset-pagos-movimientos.js",
+    "db:backfill-torneo": "npm run build && node dist/scripts/backfill-movimientos-torneo.js",
+    "db:backfill-notas-cdmx": "npm run build && node dist/scripts/backfill-notas-fecha-cdmx.js",
+    "db:setup": "npm run prisma:generate && npm run prisma:deploy && npm run db:seed"
+  },
+  "prisma": {
+    "seed": "node prisma/seed.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "devDependencies": {
+    "@types/bcryptjs": "^3.0.0",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/morgan": "^1.9.10",
+    "@types/multer": "^2.1.0",
+    "@types/node": "^25.9.1",
+    "@types/pdfkit": "^0.17.6",
+    "@types/swagger-ui-express": "^4.1.8",
+    "prisma": "^6.19.3",
+    "ts-node": "^10.9.2",
+    "tsc-watch": "^7.2.0",
+    "typescript": "^6.0.3"
+  },
+  "dependencies": {
+    "@prisma/client": "^6.19.3",
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^8.3.1",
+    "jsonwebtoken": "^9.0.3",
+    "jszip": "^3.10.1",
+    "morgan": "^1.10.1",
+    "multer": "^2.1.1",
+    "nodemailer": "^10.6.10",
+    "pdfkit": "^0.19.1",
+    "swagger-ui-express": "^5.0.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "zod": "^4.4.3"
+  },
+  "overrides": {
+    "deepmerge-ts": "^8.0.2",
+    "effect": "^3.22.1"
+  }
+}
